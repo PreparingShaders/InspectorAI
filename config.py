@@ -17,12 +17,13 @@ WORKER_URL = "https://inspectorgpt.classname1984.workers.dev"
 # ─── Пользователи ────────────────────────────────────────
 # Добавь сюда числовые ID пользователей Telegram, которым разрешен доступ
 ALLOWED_USER_IDS = [
-    435962963,
-    430825078,
-    941943738,
-    1308761656,
-    7723919865,
-    7015658962,
+    435962963, #Алексей
+    430825078, #Павел
+    941943738, #Ксюха
+    1308761656, #Олег
+    7723919865, #Вадим
+    7015658962, #
+    1059684557, # Александр Юдин
 ]
 
 # ─── Модели по умолчанию (Fallback) ───────────────────────
@@ -47,17 +48,15 @@ GEMINI_MODELS = [
 ]
 
 NUTRITION_MODELS = [
-    # 2. СПЕЦИАЛИЗИРОВАННЫЕ VISION-МОДЕЛИ (Твоя потеряшка тут!)
     'gemini-3.1-flash-lite-preview',
     'gemini-3-flash-preview',
     'gemini-2.5-flash-lite',
-    'gemini-2.5-flash',  # Высокая квота и скорость
+    'gemini-2.5-flash',
     'openai/gpt-5-nano',
     'google/gemini-2.5-flash-lite',
     'qwen/qwen3-vl-235b-a22b-thinking',
-    'qwen/qwen3-vl-30b-a3b-thinking',  # Чуть быстрее, но такая же "думающая",
+    'qwen/qwen3-vl-30b-a3b-thinking',
     'nvidia/nemotron-nano-12b-v2-vl:free'
-
 ]
 
 # ─── Промпты ─────────────────────────────────────────────
