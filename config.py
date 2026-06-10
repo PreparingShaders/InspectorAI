@@ -23,35 +23,32 @@ ALLOWED_USER_IDS = [
     1308761656, #Олег
     7723919865, #Вадим
     7015658962, #
-    1059684557, # Александр Юдин
+    1059684557, # Александр
+    914533277, #Таня
 ]
 
 # ─── Модели по умолчанию (Fallback) ───────────────────────
 DEFAULT_OPENROUTER_MODELS = [
-    "openai/gpt-oss-20b:free",  # Сбалансированная база, неплохая логика, средняя скорость.
-    "nvidia/nemotron-nano-9b-v2:free",  # Легкая, шустрая, хороша для простых команд и фаст-чата.
-    "z-ai/glm-4.5-air:free",  # Отличная "адаптивная" модель, быстрая и человечная в ответах.
-    "nvidia/nemotron-3-nano-30b-a3b:free",
-    'nvidia/nemotron-3-super-120b-a12b:free',
-    "openai/gpt-oss-120b:free"  # Очень умная (MoE), но для ТГ может быть слишком "задумчивой".
-    "tencent/hy3-preview:free",  # Умнее mini, но требует больше времени на генерацию.
+        'openai/gpt-oss-20b:free',
+        'nvidia/nemotron-3-super-120b-a12b:free',
+        'openai/gpt-oss-120b:free',
+        'poolside/laguna-m.1:free',
+        'openrouter/owl-alpha',
+        'nvidia/nemotron-3-ultra-550b-a55b:free'
 ]
 
 GEMINI_MODELS = [
-    "gemini-3-flash-preview",
-    "gemini-2.5-flash-lite",
-    "gemini-2.5-flash",
-    'gemini-2.5-pro',
     'gemini-3.1-flash-lite-preview',
-    'gemma-4-31b-it',
-    'gemma-3-27b-it'
+    'gemini-3.1-flash-lite',
+    'gemini-2.5-flash',
+    'gemini-flash-latest',
 ]
 
 NUTRITION_MODELS = [
     'gemini-3.1-flash-lite-preview',
-    'gemini-3-flash-preview',
-    'gemini-2.5-flash-lite',
+    'gemini-3.1-flash-lite',
     'gemini-2.5-flash',
+    'gemini-flash-latest',
     'openai/gpt-5-nano',
     'google/gemini-2.5-flash-lite',
     'qwen/qwen3-vl-235b-a22b-thinking',
