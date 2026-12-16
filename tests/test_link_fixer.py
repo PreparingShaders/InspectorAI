@@ -1,0 +1,116 @@
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+import utils
+
+
+def test_instagram_reel_cleans_query_and_uses_working_proxy():
+    url = (
+        "https://www.instagram.com/reel/Df2Ztt0oRgU/"
+        "?utm_source=ig_web_copy_link&fqnt=NTc4MTIwNjQ2YQ=="
+    )
+    variants = utils.build_url_variants(url)
+    assert variants is not None
+    platform, urls = variants
+    assert platform == "instagram"
+    assert urls[0] == "https://adamlikes.men/reel/Df2Ztt0oRgU/"
+    # все варианты без трекинговых параметров
+    assert all("utm_source" not in u and "fqnt" not in u for u in urls)
+    assert any(u.startswith("https://toinstagram.com/") for u in urls)
+
+
+def test_legacy_dlinstagram_link_is_migrated():
+    url = (
+        "https://www.dlinstagram.com/reel/Df2Ztt0oRgU/"
+        "?utm_source=ig_web_copy_link&fqnt=NTc4MTIwNjQ2YQ=="
+    )
+    platform, urls = utils.build_url_variants(url)
+    assert platform == "instagram"
+    assert urls[0] == "https://adamlikes.men/reel/Df2Ztt0oRgU/"
+
+
+def test_instagram_carousel_keeps_only_img_index():
+    url = "https://www.instagram.com/p/ABC123/?igsh=xyz&img_index=2&stkn=abc"
+    _, urls = utils.build_url_variants(url)
+    assert urls[0].endswith("/p/ABC123/?img_index=2")
+
+
+def test_twitter_link_clean_and_no_false_positive_for_netflix():
+    platform, urls = utils.build_url_variants(
+        "https://x.com/user/status/12345?s=20&t=abcdef"
+    )
+    assert platform == "twitter"
+    assert urls[0] == "https://fxtwitter.com/user/status/12345"
+    assert utils.build_url_variants("https://netflix.com/title/1") is None
+
+
+def test_rewrite_links_builds_variants_for_each_proxy():
+    text = "Смотри https://www.instagram.com/reel/Df2Ztt0oRgU/?igsh=1 и всё"
+    variants, count = utils.rewrite_links(text)
+    assert count == len(utils.INSTAGRAM_FRONTENDS)
+    assert len(variants) == count
+    assert variants[0].startswith("Смотри https://adamlikes.men/reel/Df2Ztt0oRgU/ и всё")
+    assert "igsh" not in variants[0]
+
+
+def test_tiktok_vxtiktok_replaced_with_working_proxy():
+    platform, urls = utils.build_url_variants(
+        "https://www.tiktok.com/@tiktok/video/7106594312292453675?is_from_webapp=1"
+    )
+    assert platform == "tiktok"
+    assert urls[0] == "https://tnktok.com/@tiktok/video/7106594312292453675"
+
+
+@pytest.mark.asyncio
+async def test_linkfixer_reposts_with_retry_button():
+    utils._linkfix_store.clear()
+    message = SimpleNamespace(
+        text="https://www.instagram.com/reel/Df2Ztt0oRgU/?igsh=abc",
+        caption=None,
+        from_user=SimpleNamespace(id=list(utils.authorized_users)[0], first_name="Вася"),
+        chat_id=-100,
+        message_thread_id=None,
+        delete=AsyncMock(),
+    )
+    sent = SimpleNamespace(message_id=77)
+    context = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock(return_value=sent)))
+    update = SimpleNamespace(message=message, edited_message=None)
+
+    with pytest.raises(Exception) as exc_info:
+        await utils.link_fixer_logic(update, context)
+    assert exc_info.value.__class__.__name__ == "ApplicationHandlerStop"
+
+    message.delete.assert_awaited_once()
+    kwargs = context.bot.send_message.await_args.kwargs
+    assert "adamlikes.men" in kwargs["text"]
+    assert "igsh" not in kwargs["text"]
+    assert kwargs["reply_markup"] is not None
+    token = kwargs["reply_markup"].inline_keyboard[0][0].callback_data.split(":", 1)[1]
+    assert token in utils._linkfix_store
+
+
+@pytest.mark.asyncio
+async def test_linkfix_callback_switches_proxy():
+    utils._linkfix_store.clear()
+    utils._linkfix_store["tok"] = {
+        "chat_id": -100,
+        "message_id": 5,
+        "author_id": 1,
+        "messages": ["msg0", "msg1"],
+        "index": 0,
+        "created_at": utils.time.time(),
+    }
+    query = SimpleNamespace(
+        data="lfx:tok",
+        from_user=SimpleNamespace(id=1),
+        answer=AsyncMock(),
+        edit_message_text=AsyncMock(),
+    )
+    update = SimpleNamespace(callback_query=query)
+    handled = await utils.handle_linkfix_callback(update, SimpleNamespace())
+    assert handled is True
+    assert utils._linkfix_store["tok"]["index"] == 1
+    query.edit_message_text.assert_awaited_once()
+    assert query.edit_message_text.await_args.args[0] == "msg1"

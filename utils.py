@@ -1,8 +1,13 @@
 import html
 import logging
+import os
 import re
+import secrets
+import time
+from collections import OrderedDict
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from telegram import LinkPreviewOptions
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions
 from telegram.ext import ApplicationHandlerStop
 
 from handlers.state import authorized_users
@@ -58,46 +63,240 @@ def get_model_short_name(model_path: str, provider: str) -> str:
     return model_path.split("/")[-1].split(":")[0]
 
 
+# ─── LinkFixer ───────────────────────────────────────────
+# Публичные фронтенды для превью в Telegram. Список настраивается через .env,
+# порядок = приоритет; кнопка «Другой прокси» перебирает варианты.
+def _env_list(name: str, default: str) -> list[str]:
+    raw = os.getenv(name, default)
+    return [part.strip().lower() for part in raw.split(",") if part.strip()]
+
+
+INSTAGRAM_FRONTENDS = _env_list("INSTAGRAM_PROXIES", "adamlikes.men,toinstagram.com,instagram7.com")
+TWITTER_FRONTENDS = _env_list("TWITTER_PROXIES", "fxtwitter.com,fixupx.com,vxtwitter.com")
+TIKTOK_FRONTENDS = _env_list("TIKTOK_PROXIES", "tnktok.com,tiktokez.com,tfxktok.com")
+
+# Хосты Instagram: обычные + старые/текущие прокси, чтобы чинить уже
+# пересланные ссылки (dlinstagram, ddinstagram, kkinstagram и т.п.).
+INSTAGRAM_HOSTS = {
+    "instagram.com", "www.instagram.com", "m.instagram.com",
+    "instagr.am", "www.instagr.am",
+    "dlinstagram.com", "www.dlinstagram.com",
+    "ddinstagram.com", "www.ddinstagram.com", "d.ddinstagram.com", "g.ddinstagram.com",
+    "kkinstagram.com", "www.kkinstagram.com",
+    "fkinstagram.com", "www.fkinstagram.com",
+    "toinstagram.com", "www.toinstagram.com",
+    "adamlikes.men", "www.adamlikes.men",
+    "instagram7.com", "www.instagram7.com",
+}
+TWITTER_HOSTS = {
+    "x.com", "www.x.com", "mobile.x.com",
+    "twitter.com", "www.twitter.com", "mobile.twitter.com",
+    "fxtwitter.com", "www.fxtwitter.com",
+    "fixupx.com", "www.fixupx.com",
+    "vxtwitter.com", "www.vxtwitter.com",
+}
+TIKTOK_HOSTS = {
+    "tiktok.com", "www.tiktok.com", "m.tiktok.com",
+    "vm.tiktok.com", "vt.tiktok.com",
+    "tnktok.com", "www.tnktok.com",
+    "tfxktok.com", "www.tfxktok.com",
+    "tiktokez.com", "www.tiktokez.com",
+    "kktiktok.com", "vxtiktok.com",
+}
+
+URL_RE = re.compile(r'https?://[^\s<>"\']+')
+IG_CONTENT_PATH_RE = re.compile(
+    r"^/(?:[A-Za-z0-9_.]+/)?(?:p|reel|reels|tv)/[A-Za-z0-9_-]+/?$"
+    r"|^/stories/[A-Za-z0-9_.]+/\d+/?$"
+)
+_LINKFIX_TTL = 86400.0
+_LINKFIX_MAX_ENTRIES = 2000
+_linkfix_store: "OrderedDict[str, dict]" = OrderedDict()
+
+
+def _prune_linkfix_store(now: float) -> None:
+    for token in [t for t, e in _linkfix_store.items() if now - e["created_at"] > _LINKFIX_TTL]:
+        _linkfix_store.pop(token, None)
+    while len(_linkfix_store) > _LINKFIX_MAX_ENTRIES:
+        _linkfix_store.popitem(last=False)
+
+
+def _instagram_query(path: str, query: str) -> str:
+    """Для постов/reels оставляем только img_index карусели, остальное — трекинг."""
+    if re.search(r"(?:^|/)p/[A-Za-z0-9_-]+/?$", path):
+        for key, value in parse_qsl(query, keep_blank_values=False):
+            if key.lower() == "img_index" and value.isdigit() and int(value) > 0:
+                return urlencode({"img_index": value})
+    return ""
+
+
+def build_url_variants(url: str) -> tuple[str, list[str]] | None:
+    """Возвращает (платформа, список URL через разные прокси) или None."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None
+    host = (parts.hostname or "").lower()
+    if not host:
+        return None
+    path = parts.path or "/"
+
+    if host in INSTAGRAM_HOSTS:
+        if not IG_CONTENT_PATH_RE.match(path):
+            return None
+        query = _instagram_query(path, parts.query)
+        return "instagram", [
+            urlunsplit(("https", frontend, path, query, ""))
+            for frontend in INSTAGRAM_FRONTENDS
+        ]
+
+    if host in TWITTER_HOSTS:
+        if "/status/" not in path and "/statuses/" not in path and "/i/web/status/" not in path:
+            return None
+        return "twitter", [
+            urlunsplit(("https", frontend, path, "", ""))
+            for frontend in TWITTER_FRONTENDS
+        ]
+
+    if host in TIKTOK_HOSTS:
+        if path in ("", "/"):
+            return None
+        return "tiktok", [
+            urlunsplit(("https", frontend, path, "", ""))
+            for frontend in TIKTOK_FRONTENDS
+        ]
+
+    return None
+
+
+def rewrite_links(text: str) -> tuple[list[str], int] | None:
+    """Строит варианты текста с заменёнными ссылками.
+
+    Возвращает (варианты_текста, число_фронтендов) или None, если чинить нечего.
+    """
+    matches = list(URL_RE.finditer(text))
+    replacements = []
+    max_variants = 0
+    for match in matches:
+        raw = match.group(0)
+        trimmed = raw.rstrip(".,;:!?)")
+        trailing = raw[len(trimmed):]
+        built = build_url_variants(trimmed)
+        if not built:
+            continue
+        platform, urls = built
+        if not urls:
+            continue
+        replacements.append((match.start(), match.end(), trimmed, trailing, platform, urls))
+        max_variants = max(max_variants, len(urls))
+
+    if not replacements:
+        return None
+
+    variants_text = []
+    for idx in range(max_variants):
+        pieces = []
+        last = 0
+        for start, end, trimmed, trailing, platform, urls in replacements:
+            pieces.append(text[last:start])
+            pieces.append(urls[idx % len(urls)] + trailing)
+            last = end
+        pieces.append(text[last:])
+        variants_text.append("".join(pieces))
+    return variants_text, max_variants
+
+
+def _linkfix_keyboard(token: str, show_button: bool) -> InlineKeyboardMarkup | None:
+    if not show_button:
+        return None
+    return InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Другой прокси", callback_data=f"lfx:{token}")]])
+
+
 async def link_fixer_logic(update, context):
     message = update.message or update.edited_message
-    if not message or not message.from_user: return
-
-
+    if not message or not message.from_user:
+        return
     if message.from_user.id not in authorized_users:
         return
 
     text = message.text or message.caption or ""
-    if not text: return
+    if not text:
+        return
 
-    replacements = {
-        r"instagram\.com/": "dlinstagram.com/",
-        r"(vm|vt|www)\.tiktok\.com/": "vxtiktok.com/",
-        r"(twitter|x)\.com/": "fxtwitter.com/",
-    }
+    rewritten = rewrite_links(text)
+    if not rewritten:
+        return
+    variants_text, count = rewritten
 
-    new_text = text
-    found = False
-    for pattern, rep in replacements.items():
-        if re.search(pattern, new_text):
-            new_text = re.sub(pattern, rep, new_text)
-            found = True
-
-    if not found: return
-
-    user_name = html.escape(message.from_user.first_name)
-    safe_text = html.escape(new_text)
-    final_text = f"✅ <b>От {user_name}:</b>\n{safe_text}"
+    user_name = html.escape(message.from_user.first_name or "")
+    final_messages = [
+        f"✅ <b>От {user_name}:</b>\n{html.escape(v)}" for v in variants_text
+    ]
+    token = secrets.token_urlsafe(8)
+    show_button = count > 1
+    reply_markup = _linkfix_keyboard(token, show_button)
 
     try:
         await message.delete()
-        await context.bot.send_message(
+        sent = await context.bot.send_message(
             chat_id=message.chat_id,
-            text=final_text,
+            text=final_messages[0],
             parse_mode="HTML",
-            message_thread_id=message.message_thread_id,
-            link_preview_options=LinkPreviewOptions(is_disabled=False, prefer_large_media=True)
+            message_thread_id=getattr(message, "message_thread_id", None),
+            link_preview_options=LinkPreviewOptions(is_disabled=False, prefer_large_media=True),
+            reply_markup=reply_markup,
         )
+        if show_button:
+            now = time.time()
+            _linkfix_store[token] = {
+                "chat_id": message.chat_id,
+                "message_id": getattr(sent, "message_id", None),
+                "author_id": message.from_user.id,
+                "messages": final_messages,
+                "index": 0,
+                "created_at": now,
+                "platforms": [v for v in variants_text],
+            }
+            _prune_linkfix_store(now)
     except Exception as e:
         logging.error(f"⚠️ Ошибка LinkFixer: {e}")
-    
+
     raise ApplicationHandlerStop
+
+
+async def handle_linkfix_callback(update, context):
+    """Кнопка «Другой прокси»: переключает фронтенд и редактирует сообщение."""
+    query = update.callback_query
+    if not query or not (query.data or "").startswith("lfx:"):
+        return False
+    token = query.data.split(":", 1)[1]
+    now = time.time()
+    entry = _linkfix_store.get(token)
+    if not entry or now - entry["created_at"] > _LINKFIX_TTL:
+        _linkfix_store.pop(token, None)
+        try:
+            await query.answer("Кнопка устарела, отправьте ссылку заново.", show_alert=True)
+        except Exception:
+            pass
+        return True
+
+    if query.from_user.id != entry["author_id"] and query.from_user.id not in authorized_users:
+        try:
+            await query.answer("Переключить может автор ссылки или админ.", show_alert=True)
+        except Exception:
+            pass
+        return True
+
+    entry["index"] = (entry["index"] + 1) % len(entry["messages"])
+    idx = entry["index"]
+    try:
+        await query.edit_message_text(
+            entry["messages"][idx],
+            parse_mode="HTML",
+            link_preview_options=LinkPreviewOptions(is_disabled=False, prefer_large_media=True),
+            reply_markup=_linkfix_keyboard(token, True),
+        )
+        await query.answer(f"Прокси {idx + 1}/{len(entry['messages'])}")
+    except Exception as e:
+        logging.error(f"⚠️ Ошибка переключения прокси: {e}")
+    return True

@@ -17,7 +17,7 @@ from llm_service import (
 )
 from transcription import get_transcription_service
 from settings_store import save_setting
-from utils import get_model_short_name
+from utils import get_model_short_name, handle_linkfix_callback
 from handlers.state import (
     authorized_users, user_selected_model, user_selected_nutrition_model, user_selected_provider
 )
@@ -306,6 +306,11 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     data = query.data
+
+    if data and data.startswith("lfx:"):
+        await handle_linkfix_callback(update, context)
+        return
+
     user_id = query.from_user.id
 
     if user_id not in authorized_users:
