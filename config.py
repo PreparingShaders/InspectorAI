@@ -34,14 +34,10 @@ ALLOWED_GROUP_IDS: set[int] = {
 }
 
 # ─── Модели по умолчанию (Fallback) ───────────────────────
-DEFAULT_OPENROUTER_MODELS = [
-    'openai/gpt-oss-20b:free',
-    'nvidia/nemotron-3-super-120b-a12b:free',
-    'openai/gpt-oss-120b:free',
-    'poolside/laguna-m.1:free',
-    'openrouter/owl-alpha',
-    'nvidia/nemotron-3-ultra-550b-a55b:free',
-]
+# Бесплатные модели OpenRouter берутся динамически из API (/api/v1/models):
+# жёсткий список быстро устаревает и даёт 404. Пустой список = пока API не
+# ответил, используем модели Gemini.
+DEFAULT_OPENROUTER_MODELS: list[str] = []
 
 GEMINI_MODELS = [
     'gemini-3.1-flash-lite-preview',

@@ -85,9 +85,12 @@ def main():
 
     jq = app.job_queue
     if jq:
-        jq.run_once(update_models_job, when=0)
-        jq.run_repeating(update_models_job, interval=1800)
-        jq.run_repeating(backup_job, interval=86400, first=3600)
+        # Запас misfire_grace_time: старт приложения может занять несколько секунд,
+        # и без него первый запуск задачи считается «пропущенным».
+        job_opts = {"misfire_grace_time": 120, "coalesce": True}
+        jq.run_once(update_models_job, when=0, job_kwargs=job_opts)
+        jq.run_repeating(update_models_job, interval=1800, job_kwargs=job_opts)
+        jq.run_repeating(backup_job, interval=86400, first=3600, job_kwargs=job_opts)
 
     # --- РЕГИСТРАЦИЯ ХЕНДЛЕРОВ ---
 

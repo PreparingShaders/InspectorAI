@@ -138,29 +138,35 @@ def _is_transient_error(error: Exception) -> bool:
 
 
 def fetch_dynamic_models():
+    """Возвращает актуальный список бесплатных моделей OpenRouter из API.
+
+    None — если запрос к API не удался (тогда оставляем прошлый список).
+    """
     url = "https://openrouter.ai/api/v1/models"
     try:
         response = requests.get(url, timeout=10)
-        if response.status_code == 200:
-            all_models = response.json().get('data', [])
-            result = DEFAULT_OPENROUTER_MODELS.copy()
-            for m in all_models:
-                m_id = m.get('id', '')
-                pricing = m.get('pricing', {})
-                is_free = pricing.get('prompt') == "0" and pricing.get('completion') == "0"
-                if is_free and m_id not in result and m_id != "openrouter/free":
-                    if model_health.is_available(m_id):
-                        result.append(m_id)
-            return result[:15]
+        if response.status_code != 200:
+            logger.warning("OpenRouter models API вернул статус %s", response.status_code)
+            return None
+        all_models = response.json().get('data', [])
+        result: list[str] = []
+        for m in all_models:
+            m_id = m.get('id', '')
+            pricing = m.get('pricing', {})
+            is_free = pricing.get('prompt') == "0" and pricing.get('completion') == "0"
+            if (is_free and m_id and m_id != "openrouter/free"
+                    and m_id not in result and model_health.is_available(m_id)):
+                result.append(m_id)
+        return result[:15]
     except requests.exceptions.RequestException as e:
         logger.warning("Ошибка обновления моделей: %s", e)
-    return DEFAULT_OPENROUTER_MODELS
+        return None
 
 
 def update_model_mappings():
     global current_free_or_models, OPENROUTER_MODEL_BY_ID, NUTRITION_MODEL_BY_ID, GEMINI_MODEL_BY_ID
     new_models = fetch_dynamic_models()
-    if new_models:
+    if new_models is not None:
         current_free_or_models = new_models
         OPENROUTER_MODEL_BY_ID.clear()
         for i, m in enumerate(current_free_or_models):
