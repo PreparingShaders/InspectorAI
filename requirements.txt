@@ -1,5 +1,5 @@
 # requirements.txt
-python-telegram-bot[job-queue]>=22.5
+python-telegram-bot[job-queue]>=22.8
 python-dotenv>=1.0.0
 google-genai>=1.0.0
 openai>=1.0.0

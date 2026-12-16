@@ -14,6 +14,7 @@ os.environ.setdefault("InspectorGPT", "123456:TEST_TOKEN")
 os.environ.setdefault("GEMINI_API_KEY", "test-gemini-key")
 os.environ.setdefault("OPEN_ROUTER_API_KEY", "test-openrouter-key")
 os.environ.setdefault("ALLOWED_GROUP_IDS", "")
+os.environ.setdefault("STREAMING_ENABLED", "0")
 
 
 @pytest.fixture(autouse=True)

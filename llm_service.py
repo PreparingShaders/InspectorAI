@@ -305,7 +305,8 @@ async def _try_complete(prov: str, model: str, system_instruction: str, history:
 
 async def _try_stream(update, context, status_msg, prov: str, model: str, system_instruction: str,
                       history: list[dict], query: str, image_data: bytes | None,
-                      header: str, chat_id: int, thread_id: int | None) -> tuple[str | None, bool]:
+                      header: str, chat_id: int, thread_id: int | None,
+                      use_draft: bool = False) -> tuple[str | None, bool]:
     """Пробует потоковую генерацию. Возвращает (ответ, был_ли_первый_токен)."""
     provider = _get_provider(prov)
     started = time.perf_counter()
@@ -322,10 +323,10 @@ async def _try_stream(update, context, status_msg, prov: str, model: str, system
 
     responder = StreamingResponder(
         context.bot, chat_id=chat_id, thread_id=thread_id,
-        message_id=getattr(status_msg, "message_id", None) if status_msg else None,
-        use_draft=False,
+        message_id=None if use_draft else (getattr(status_msg, "message_id", None) if status_msg else None),
+        use_draft=use_draft,
     )
-    if status_msg is None:
+    if use_draft or status_msg is None:
         await responder.start()
     accumulator = [first]
     await responder.add_text(first)
@@ -352,15 +353,26 @@ async def _try_stream(update, context, status_msg, prov: str, model: str, system
 async def process_llm(update, context, query, selected_model=None, selected_provider=None,
                       thread_id=None, mode="chat", image_data=None,
                       suppress_direct_reply=False, system_prompt_override: str | None = None):
-    chat_id = update.effective_chat.id
+    chat = update.effective_chat
+    chat_id = chat.id
+    chat_type = getattr(chat, "type", None)
 
     if system_prompt_override:
         system_instruction = system_prompt_override
     else:
         system_instruction = get_system_prompt(mode)
 
+    streaming = _streaming_enabled() and not suppress_direct_reply
+    # Черновики Telegram (sendMessageDraft) доступны только в личке (PTB 22.8+);
+    # в группах стримим через editMessageText.
+    use_draft = (
+        streaming
+        and chat_type == "private"
+        and hasattr(context.bot, "send_message_draft")
+    )
+
     status_msg = None
-    if not suppress_direct_reply:
+    if not suppress_direct_reply and not use_draft:
         status_text = "⚡️ Думаю..."
         if mode == "inspector":
             status_text = "🔍 Проверяю факты..."
@@ -371,16 +383,18 @@ async def process_llm(update, context, query, selected_model=None, selected_prov
         )
 
     final_query = query
-    if mode == "inspector" and status_msg:
-        await context.bot.edit_message_text(
-            chat_id=chat_id, message_id=status_msg.message_id, text="🌐 Ищу информацию в сети..."
-        )
+    if mode == "inspector":
+        if status_msg:
+            await context.bot.edit_message_text(
+                chat_id=chat_id, message_id=status_msg.message_id, text="🌐 Ищу информацию в сети..."
+            )
         search_term = (query or "").replace("ОБЪЕКТ ПРОВЕРКИ:", "").split("\n\nВОПРОС:")[0].strip()
         web_data = await get_web_context(search_term)
         if web_data:
-            await context.bot.edit_message_text(
-                chat_id=chat_id, message_id=status_msg.message_id, text="🧠 Анализирую данные..."
-            )
+            if status_msg:
+                await context.bot.edit_message_text(
+                    chat_id=chat_id, message_id=status_msg.message_id, text="🧠 Анализирую данные..."
+                )
             final_query = f"ДАННЫЕ ИЗ СЕТИ:\n{web_data}\n\nЗАПРОС:\n{query}"
 
     history_before = chat_histories.get(chat_id)
@@ -388,7 +402,6 @@ async def process_llm(update, context, query, selected_model=None, selected_prov
 
     models_to_try = _build_model_list(selected_model, mode)
     reply_text, used_model_path, used_prov = None, None, None
-    streaming = _streaming_enabled() and not suppress_direct_reply
 
     for prov, m_path in models_to_try:
         if not model_health.is_available(m_path):
@@ -409,6 +422,7 @@ async def process_llm(update, context, query, selected_model=None, selected_prov
             reply_text, got_token = await _try_stream(
                 update, context, status_msg, prov, m_path, system_instruction,
                 history_before, final_query, image_data, header, chat_id, thread_id,
+                use_draft=use_draft,
             )
             if got_token:
                 used_model_path, used_prov = m_path, prov
@@ -437,10 +451,14 @@ async def process_llm(update, context, query, selected_model=None, selected_prov
         return reply_text, used_model_path
 
     if not reply_text:
+        fail_text = "😔 Не удалось получить ответ от моделей. Попробуйте позже."
         if status_msg:
             await context.bot.edit_message_text(
-                chat_id=chat_id, message_id=status_msg.message_id,
-                text="😔 Не удалось получить ответ от моделей. Попробуйте позже.",
+                chat_id=chat_id, message_id=status_msg.message_id, text=fail_text,
+            )
+        else:
+            await context.bot.send_message(
+                chat_id=chat_id, text=fail_text, message_thread_id=thread_id,
             )
         return ""
 

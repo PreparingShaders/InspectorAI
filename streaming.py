@@ -78,6 +78,7 @@ class StreamingResponder:
             await self.bot.send_message_draft(
                 chat_id=self.chat_id, draft_id=self.draft_id,
                 text=text[:MessageLimit.MAX_TEXT_LENGTH],
+                message_thread_id=self.thread_id,
             )
         except Exception as e:
             logger.warning("send_message_draft упал, переключаюсь на edit: %s", e)
