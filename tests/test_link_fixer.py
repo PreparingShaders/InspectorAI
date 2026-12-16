@@ -18,7 +18,7 @@ def test_instagram_reel_cleans_query_and_uses_working_proxy():
     assert urls[0] == "https://adamlikes.men/reel/Df2Ztt0oRgU/"
     # все варианты без трекинговых параметров
     assert all("utm_source" not in u and "fqnt" not in u for u in urls)
-    assert any(u.startswith("https://toinstagram.com/") for u in urls)
+    assert len(urls) == 1
 
 
 def test_legacy_dlinstagram_link_is_migrated():
@@ -64,8 +64,32 @@ def test_tiktok_vxtiktok_replaced_with_working_proxy():
 
 
 @pytest.mark.asyncio
-async def test_linkfixer_reposts_with_retry_button():
+async def test_linkfixer_default_single_proxy_has_no_retry_button():
     utils._linkfix_store.clear()
+    message = SimpleNamespace(
+        text="https://www.instagram.com/reel/Df2Ztt0oRgU/?igsh=abc",
+        caption=None,
+        from_user=SimpleNamespace(id=list(utils.authorized_users)[0], first_name="Вася"),
+        chat_id=-100,
+        message_thread_id=None,
+        delete=AsyncMock(),
+    )
+    sent = SimpleNamespace(message_id=77)
+    context = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock(return_value=sent)))
+    update = SimpleNamespace(message=message, edited_message=None)
+
+    with pytest.raises(Exception) as exc_info:
+        await utils.link_fixer_logic(update, context)
+    assert exc_info.value.__class__.__name__ == "ApplicationHandlerStop"
+    kwargs = context.bot.send_message.await_args.kwargs
+    assert "adamlikes.men" in kwargs["text"]
+    assert kwargs["reply_markup"] is None
+
+
+@pytest.mark.asyncio
+async def test_linkfixer_reposts_with_retry_button(monkeypatch):
+    utils._linkfix_store.clear()
+    monkeypatch.setattr(utils, "INSTAGRAM_FRONTENDS", ["adamlikes.men", "toinstagram.com"])
     message = SimpleNamespace(
         text="https://www.instagram.com/reel/Df2Ztt0oRgU/?igsh=abc",
         caption=None,
@@ -114,3 +138,10 @@ async def test_linkfix_callback_switches_proxy():
     assert utils._linkfix_store["tok"]["index"] == 1
     query.edit_message_text.assert_awaited_once()
     assert query.edit_message_text.await_args.args[0] == "msg1"
+
+
+def test_only_verified_proxies_in_defaults():
+    assert utils.INSTAGRAM_FRONTENDS == ["adamlikes.men"]
+    assert "tfxktok.com" not in utils.TIKTOK_FRONTENDS
+    assert "instagram7.com" not in utils.INSTAGRAM_FRONTENDS
+    assert "toinstagram.com" not in utils.INSTAGRAM_FRONTENDS

@@ -114,7 +114,7 @@ python main.py
 ---
 
 ## 🔗 Превью ссылок
-Бот пересоздаёт сообщения с Instagram / X / TikTok ссылками через прокси для превью: чистит трекинговые query-параметры (`utm_*`, `igsh`, `fqnt`, `stkn` и др., для каруселей сохраняет `img_index`) и подставляет рабочий фронтенд (Instagram: `adamlikes.men`, `toinstagram.com`; X: `fxtwitter.com`, `fixupx.com`; TikTok: `tnktok.com`). Под сообщением есть кнопка «🔄 Другой прокси» для переключения фронтенда, если превью не отобразилось. Списки прокси задаются в `.env` (`INSTAGRAM_PROXIES`, `TWITTER_PROXIES`, `TIKTOK_PROXIES`).
+Бот пересоздаёт сообщения с Instagram / X / TikTok ссылками через прокси для превью: чистит трекинговые query-параметры (`utm_*`, `igsh`, `fqnt`, `stkn` и др., для каруселей сохраняет `img_index`) и подставляет рабочий фронтенд (Instagram: `adamlikes.men`; X: `fxtwitter.com`, `fixupx.com`, `vxtwitter.com`; TikTok: `tnktok.com`, `tiktokez.com`). Под сообщением есть кнопка «🔄 Другой прокси» для переключения фронтенда, если превью не отобразилось (появляется только при 2+ прокси в списке). Списки прокси задаются в `.env` (`INSTAGRAM_PROXIES`, `TWITTER_PROXIES`, `TIKTOK_PROXIES`).
 
 ## 📖 Команды
 `/start` — меню, `/help` — полная справка по командам и фразам-триггерам, `/model` — выбор модели, `/profile` — профиль питания, `/cancel` — отмена действия. Список команд также публикуется в меню Telegram.
