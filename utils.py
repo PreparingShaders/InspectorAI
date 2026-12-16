@@ -66,8 +66,8 @@ def get_model_short_name(model_path: str, provider: str) -> str:
 # ─── LinkFixer ───────────────────────────────────────────
 # Публичные фронтенды для превью в Telegram. Список настраивается через .env,
 # порядок = приоритет; кнопка «Другой прокси» появляется, только если вариантов > 1.
-# По умолчанию оставлены только проверенные:
-# - Instagram: adamlikes.men (абсолютные og:video, ненулевые размеры);
+# По умолчанию оставлены только проверенные в живом Telegram:
+# - Instagram: toinstagram.com (adamlikes.men и instagram7.com превью не дают);
 # - X: fxtwitter/fixupx/vxtwitter;
 # - TikTok: tnktok (tiktokez — резерв).
 def _env_list(name: str, default: str) -> list[str]:
@@ -75,7 +75,7 @@ def _env_list(name: str, default: str) -> list[str]:
     return [part.strip().lower() for part in raw.split(",") if part.strip()]
 
 
-INSTAGRAM_FRONTENDS = _env_list("INSTAGRAM_PROXIES", "adamlikes.men")
+INSTAGRAM_FRONTENDS = _env_list("INSTAGRAM_PROXIES", "toinstagram.com")
 TWITTER_FRONTENDS = _env_list("TWITTER_PROXIES", "fxtwitter.com,fixupx.com,vxtwitter.com")
 TIKTOK_FRONTENDS = _env_list("TIKTOK_PROXIES", "tnktok.com,tiktokez.com")
 

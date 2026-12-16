@@ -15,7 +15,7 @@ def test_instagram_reel_cleans_query_and_uses_working_proxy():
     assert variants is not None
     platform, urls = variants
     assert platform == "instagram"
-    assert urls[0] == "https://adamlikes.men/reel/Df2Ztt0oRgU/"
+    assert urls[0] == "https://toinstagram.com/reel/Df2Ztt0oRgU/"
     # все варианты без трекинговых параметров
     assert all("utm_source" not in u and "fqnt" not in u for u in urls)
     assert len(urls) == 1
@@ -28,7 +28,7 @@ def test_legacy_dlinstagram_link_is_migrated():
     )
     platform, urls = utils.build_url_variants(url)
     assert platform == "instagram"
-    assert urls[0] == "https://adamlikes.men/reel/Df2Ztt0oRgU/"
+    assert urls[0] == "https://toinstagram.com/reel/Df2Ztt0oRgU/"
 
 
 def test_instagram_carousel_keeps_only_img_index():
@@ -51,7 +51,7 @@ def test_rewrite_links_builds_variants_for_each_proxy():
     variants, count = utils.rewrite_links(text)
     assert count == len(utils.INSTAGRAM_FRONTENDS)
     assert len(variants) == count
-    assert variants[0].startswith("Смотри https://adamlikes.men/reel/Df2Ztt0oRgU/ и всё")
+    assert variants[0].startswith("Смотри https://toinstagram.com/reel/Df2Ztt0oRgU/ и всё")
     assert "igsh" not in variants[0]
 
 
@@ -82,14 +82,14 @@ async def test_linkfixer_default_single_proxy_has_no_retry_button():
         await utils.link_fixer_logic(update, context)
     assert exc_info.value.__class__.__name__ == "ApplicationHandlerStop"
     kwargs = context.bot.send_message.await_args.kwargs
-    assert "adamlikes.men" in kwargs["text"]
+    assert "toinstagram.com" in kwargs["text"]
     assert kwargs["reply_markup"] is None
 
 
 @pytest.mark.asyncio
 async def test_linkfixer_reposts_with_retry_button(monkeypatch):
     utils._linkfix_store.clear()
-    monkeypatch.setattr(utils, "INSTAGRAM_FRONTENDS", ["adamlikes.men", "toinstagram.com"])
+    monkeypatch.setattr(utils, "INSTAGRAM_FRONTENDS", ["toinstagram.com", "adamlikes.men"])
     message = SimpleNamespace(
         text="https://www.instagram.com/reel/Df2Ztt0oRgU/?igsh=abc",
         caption=None,
@@ -108,7 +108,7 @@ async def test_linkfixer_reposts_with_retry_button(monkeypatch):
 
     message.delete.assert_awaited_once()
     kwargs = context.bot.send_message.await_args.kwargs
-    assert "adamlikes.men" in kwargs["text"]
+    assert "toinstagram.com" in kwargs["text"]
     assert "igsh" not in kwargs["text"]
     assert kwargs["reply_markup"] is not None
     token = kwargs["reply_markup"].inline_keyboard[0][0].callback_data.split(":", 1)[1]
@@ -141,7 +141,7 @@ async def test_linkfix_callback_switches_proxy():
 
 
 def test_only_verified_proxies_in_defaults():
-    assert utils.INSTAGRAM_FRONTENDS == ["adamlikes.men"]
+    assert utils.INSTAGRAM_FRONTENDS == ["toinstagram.com"]
     assert "tfxktok.com" not in utils.TIKTOK_FRONTENDS
     assert "instagram7.com" not in utils.INSTAGRAM_FRONTENDS
-    assert "toinstagram.com" not in utils.INSTAGRAM_FRONTENDS
+    assert "adamlikes.men" not in utils.INSTAGRAM_FRONTENDS
