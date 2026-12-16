@@ -4,7 +4,7 @@ warnings.filterwarnings("ignore", category=UserWarning, module='telegram.ext')
 
 import logging
 import asyncio
-from telegram import Update
+from telegram import BotCommand, Update
 from telegram.ext import (
     ApplicationBuilder,
     CommandHandler,
@@ -16,6 +16,7 @@ from telegram.ext import (
 
 from config import BOT_TOKEN
 from handlers.base import start # Импортируем напрямую start
+from handlers.help_handler import help_command
 from handlers.common_handlers import (
     show_model_selection, handle_private,
     handle_group, callback_handler, handle_voice,
@@ -66,6 +67,20 @@ async def backup_job(context: ContextTypes.DEFAULT_TYPE):
     if created:
         logging.info("💾 Создано резервных копий: %s", len(created))
 
+async def post_init(application):
+    """Публикует список команд в меню Telegram (кнопка «Меню»)."""
+    try:
+        await application.bot.set_my_commands([
+            BotCommand("start", "Главное меню"),
+            BotCommand("help", "Все команды и подсказки"),
+            BotCommand("model", "Выбрать модель ИИ"),
+            BotCommand("profile", "Настроить профиль питания"),
+            BotCommand("cancel", "Отменить текущее действие"),
+        ])
+    except Exception as e:
+        logging.warning("Не удалось установить меню команд: %s", e)
+
+
 def main():
     if not BOT_TOKEN:
         logging.error("❌ BOT_TOKEN не найден!")
@@ -80,6 +95,7 @@ def main():
         ApplicationBuilder()
         .token(BOT_TOKEN)
         .concurrent_updates(PerChatUpdateProcessor(8))
+        .post_init(post_init)
         .build()
     )
 
@@ -103,6 +119,7 @@ def main():
 
     # 2. Основные команды и кнопки
     app.add_handler(CommandHandler("start", start)) # Используем start напрямую
+    app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("hide_menu", hide_menu))
     app.add_handler(MessageHandler(filters.Regex('^🥗 Нутрициолог$'), show_nutrition_menu))
     app.add_handler(MessageHandler(filters.Regex('^🏋️ Тренировки$'), show_workouts_menu))
