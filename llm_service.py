@@ -307,8 +307,14 @@ async def _try_complete(prov: str, model: str, system_instruction: str, history:
 async def _try_stream(update, context, status_msg, prov: str, model: str, system_instruction: str,
                       history: list[dict], query: str, image_data: bytes | None,
                       header: str, chat_id: int, thread_id: int | None,
-                      use_draft: bool = False) -> tuple[str | None, bool]:
-    """Пробует потоковую генерацию. Возвращает (ответ, был_ли_первый_токен)."""
+                      use_draft: bool = False, draft_id: int | None = None) -> tuple[str | None, bool]:
+    """Пробует потоковую генерацию.
+
+    Возвращает (ответ, успешно_завершено). При ошибке до первого токена или
+    обрыве посреди потока не фиксирует частичный ответ как результат — вызывающий
+    код должен попробовать следующую модель. Черновик/сообщение переиспользуются,
+    чтобы новая попытка переписала частичный текст, а не оставила его в чате.
+    """
     provider = _get_provider(prov)
     started = time.perf_counter()
     try:
@@ -326,6 +332,7 @@ async def _try_stream(update, context, status_msg, prov: str, model: str, system
         context.bot, chat_id=chat_id, thread_id=thread_id,
         message_id=None if use_draft else (getattr(status_msg, "message_id", None) if status_msg else None),
         use_draft=use_draft,
+        draft_id=draft_id,
         # Черновики можно обновлять чаще; правки сообщения — умеренно,
         # чтобы не ловить flood-лимиты Telegram.
         throttle_interval=0.25 if use_draft else 0.5,
@@ -342,10 +349,12 @@ async def _try_stream(update, context, status_msg, prov: str, model: str, system
                 await responder.add_text(chunk)
     except Exception as e:
         model_health.mark_failure(model, e)
-        logger.error("Поток %s/%s оборвался: %s", prov, model, e)
         partial = "".join(accumulator)
-        await responder.finalize(html.escape(partial) + "\n\n<i>⚠️ Ответ оборвался, попробуйте повторить.</i>")
-        return partial, True
+        logger.warning(
+            "Поток %s/%s оборвался после %d символов: %s; пробую следующую модель",
+            prov, model, len(partial), e,
+        )
+        return partial or None, False
 
     reply_text = "".join(accumulator)
     elapsed = time.perf_counter() - started
@@ -414,6 +423,12 @@ async def process_llm(update, context, query, selected_model=None, selected_prov
         and chat_type == "private"
         and hasattr(context.bot, "send_message_draft")
     )
+    # Один draft_id на запрос: при fallback новая модель перепишет черновик,
+    # а не создаст второй параллельный.
+    draft_id = (
+        abs(hash((chat_id, thread_id, time.time()))) % 2_000_000_000 + 1
+        if use_draft else None
+    )
 
     status_msg = None
     if not suppress_direct_reply and not use_draft:
@@ -479,17 +494,18 @@ async def process_llm(update, context, query, selected_model=None, selected_prov
         if streaming:
             used_model_name = get_model_short_name(m_path, prov)
             header = f"<b>{html.escape(prov.capitalize())}: {html.escape(used_model_name)}</b>"
-            reply_text, got_token = await _try_stream(
+            stream_reply, completed = await _try_stream(
                 update, context, status_msg, prov, m_path, system_instruction,
                 history_before, final_query, image_data, header, chat_id, thread_id,
-                use_draft=use_draft,
+                use_draft=use_draft, draft_id=draft_id,
             )
-            if got_token:
+            if completed and stream_reply:
+                reply_text = stream_reply
                 used_model_path, used_prov = m_path, prov
                 break
-            if reply_text:
-                used_model_path, used_prov = m_path, prov
-                break
+            # Частичный ответ оборвавшегося потока не принимаем: следующая
+            # модель перепишет черновик/сообщение своим ответом.
+            reply_text = None
             continue
 
         reply_text = await _try_complete(
