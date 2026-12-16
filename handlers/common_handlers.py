@@ -240,11 +240,17 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    parts = [f"🎤 <blockquote>{html.escape(result.original)}</blockquote>"]
+    header_parts = ["<b>Расшифровка</b>"]
+    if chat.type != "private" and user and user.first_name:
+        header_parts.append(html.escape(user.first_name))
+    if result.model:
+        header_parts.append(f"<code>{html.escape(result.model)}</code>")
+    parts = [
+        " · ".join(header_parts),
+        f"🎤 <blockquote>{html.escape(result.original)}</blockquote>",
+    ]
     if result.translation:
         parts.append(f"🌐 {html.escape(result.translation)}")
-    if chat.type != "private":
-        parts.insert(0, f"<b>Расшифровка</b> · {html.escape(user.first_name or '')}")
 
     await message.reply_text(
         "\n".join(parts),

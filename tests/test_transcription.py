@@ -25,7 +25,7 @@ async def test_gemini_provider_parses_json_and_translation():
     provider = GeminiTranscriptionProvider(client=client, model="gemini-2.5-flash")
 
     result = await provider.transcribe(b"ogg-bytes", "audio/ogg")
-    assert result == TranscriptionResult(original="hello world", translation="привет мир", language="en")
+    assert result == TranscriptionResult(original="hello world", translation="привет мир", language="en", model="gemini-2.5-flash")
     called_kwargs = client.aio.models.generate_content.call_args.kwargs
     assert called_kwargs["model"] == "gemini-2.5-flash"
     parts = called_kwargs["contents"][0].parts

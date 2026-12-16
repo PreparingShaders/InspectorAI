@@ -35,6 +35,7 @@ class TranscriptionResult:
     original: str
     translation: str | None = None
     language: str | None = None
+    model: str | None = None
 
 
 class TranscriptionProvider(Protocol):
@@ -126,7 +127,10 @@ class GeminiTranscriptionProvider:
             translation = str(data.get("translation") or "").strip() or None
             if translation and (translation == original or _is_russian(language)):
                 translation = None
-            return TranscriptionResult(original=original, translation=translation, language=language)
+            return TranscriptionResult(
+                original=original, translation=translation,
+                language=language, model=self.model,
+            )
         return None
 
 
@@ -166,7 +170,10 @@ class WhisperTranscriptionProvider:
                 return None
         if not text:
             return None
-        return TranscriptionResult(original=text, translation=None, language=language)
+        return TranscriptionResult(
+            original=text, translation=None, language=language,
+            model=f"whisper-{self.model_name}",
+        )
 
 
 class TranscriptionService:

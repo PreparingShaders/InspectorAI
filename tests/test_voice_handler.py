@@ -37,7 +37,7 @@ async def test_group_voice_transcribed_and_replied(monkeypatch):
     monkeypatch.setattr(config, "ALLOWED_GROUP_IDS", {-100})
     monkeypatch.setattr(common_handlers, "get_transcription_service",
                         lambda: SimpleNamespace(transcribe=AsyncMock(
-                            return_value=TranscriptionResult("hello <world>", "привет <мир>", "en"))))
+                            return_value=TranscriptionResult("hello <world>", "привет <мир>", "en", "gemini-2.5-flash"))))
     handle_group = AsyncMock()
     monkeypatch.setattr(common_handlers, "handle_group", handle_group)
 
@@ -49,6 +49,7 @@ async def test_group_voice_transcribed_and_replied(monkeypatch):
     text = update.message.reply_text.await_args.args[0]
     assert "hello &lt;world&gt;" in text
     assert "привет &lt;мир&gt;" in text
+    assert "gemini-2.5-flash" in text
     assert update.message.reply_text.await_args.kwargs["reply_to_message_id"] == 10
     handle_group.assert_awaited_once()
     assert handle_group.await_args.kwargs["voice_text"] == "hello <world>"
