@@ -13,3 +13,4 @@ __pycache__/
 finance_db.json
 nutrition.db
 *.db
+venv/
