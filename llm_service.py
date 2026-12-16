@@ -20,7 +20,8 @@ from telegram.error import BadRequest
 import config
 from config import (
     GEMINI_API_KEY, OPEN_ROUTER_API_KEY, WORKER_URL, NUTRITION_MODELS,
-    DEFAULT_OPENROUTER_MODELS, GEMINI_MODELS, API_TIMEOUT, get_system_prompt,
+    DEFAULT_OPENROUTER_MODELS, GEMINI_MODELS, API_TIMEOUT, CHECK_WORDS, TRIGGERS,
+    get_system_prompt,
 )
 from llm_providers import GeminiProvider, OpenRouterProvider
 from streaming import StreamingResponder
@@ -354,6 +355,45 @@ async def _try_stream(update, context, status_msg, prov: str, model: str, system
     return reply_text, True
 
 
+def _extract_search_term(query: str) -> str:
+    """Достаёт из промпта фактчека то, что реально нужно искать.
+
+    В reply-режиме запрос выглядит как «Контекст: <цитата>\nВопрос: <реплика>».
+    Искать нужно прежде всего цитату/проверяемое утверждение, а не служебные
+    слова вроде «чекай» или «проверь».
+    """
+    text = (query or "").strip()
+    if not text:
+        return ""
+    if "ОБЪЕКТ ПРОВЕРКИ:" in text:
+        text = text.replace("ОБЪЕКТ ПРОВЕРКИ:", " ").strip()
+    if "Вопрос:" in text:
+        before, ask = text.rsplit("Вопрос:", 1)
+        ctx = before.strip()
+        for prefix in ("Контекст:", "КОНТЕКСТ ПРЕДЫДУЩЕГО СООБЩЕНИЯ:"):
+            if ctx.startswith(prefix):
+                ctx = ctx[len(prefix):].strip()
+                break
+        ask = ask.strip()
+        for word in CHECK_WORDS:
+            ask = re.sub(rf"(?i)(?<!\w){re.escape(word)}(?!\w)", " ", ask)
+        ask = re.sub(r"\s+", " ", ask).strip(" .,:;-—")
+        if ctx and (not ask or len(ask) < 4):
+            return ctx
+        if ctx and ask:
+            return f"{ctx} {ask}"
+        return ask or ctx or text
+
+    # Без reply: убираем ведущие служебные слова («проверь: ...», «чекай ...»).
+    prefix_re = r"^(" + "|".join(re.escape(w) for w in CHECK_WORDS) + r")\b[\s,:;-]*"
+    for _ in range(2):
+        new_text = re.sub(prefix_re, "", text, flags=re.IGNORECASE).strip()
+        if new_text == text:
+            break
+        text = new_text
+    return text
+
+
 async def process_llm(update, context, query, selected_model=None, selected_provider=None,
                       thread_id=None, mode="chat", image_data=None,
                       suppress_direct_reply=False, system_prompt_override: str | None = None):
@@ -392,14 +432,30 @@ async def process_llm(update, context, query, selected_model=None, selected_prov
             await context.bot.edit_message_text(
                 chat_id=chat_id, message_id=status_msg.message_id, text="🌐 Ищу информацию в сети..."
             )
-        search_term = (query or "").replace("ОБЪЕКТ ПРОВЕРКИ:", "").split("\n\nВОПРОС:")[0].strip()
-        web_data = await get_web_context(search_term)
+        search_term = _extract_search_term(query)
+        web_data = await get_web_context(search_term) if search_term else None
         if web_data:
             if status_msg:
                 await context.bot.edit_message_text(
                     chat_id=chat_id, message_id=status_msg.message_id, text="🧠 Анализирую данные..."
                 )
-            final_query = f"ДАННЫЕ ИЗ СЕТИ:\n{web_data}\n\nЗАПРОС:\n{query}"
+            evidence_block = web_data
+        else:
+            if status_msg:
+                await context.bot.edit_message_text(
+                    chat_id=chat_id, message_id=status_msg.message_id,
+                    text="⚠️ Свежих источников не нашлось, формирую вывод...",
+                )
+            logger.info("Фактчек: поиск не дал результатов по запросу %r", search_term)
+            evidence_block = (
+                "ПОИСК НЕ ДАЛ РЕЗУЛЬТАТОВ. Доказательств нет.\n"
+                "Не называй утверждение фейком или ложью. Вердикт должен быть "
+                "«Недостаточно данных», а в разборе объясни, каких источников не хватает."
+            )
+        final_query = (
+            f"ДОКАЗАТЕЛЬСТВА ИЗ СЕТИ:\n{evidence_block}\n\n"
+            f"ЗАПРОС НА ПРОВЕРКУ:\n{query}"
+        )
 
     history_before = chat_histories.get(chat_id)
     chat_histories.append(chat_id, "user", query or "[Фото]")
