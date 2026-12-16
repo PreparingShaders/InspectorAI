@@ -5,8 +5,10 @@ import asyncio
 import html
 import logging
 import os
+import re
 import time
 from collections import OrderedDict
+from decimal import Decimal, InvalidOperation
 
 import requests
 from google import genai
@@ -137,8 +139,74 @@ def _is_transient_error(error: Exception) -> bool:
                                    "connection", "temporar", "rate limit"])
 
 
+_NON_CHAT_MODEL_RE = re.compile(
+    r"(toolcall|tool-call|tool_call|lyria|embed|embedding|rerank|whisper|tts|speech|"
+    r"audio|music|image|video|diffusion|flux|sdxl|moderation|guard|safeguard|search|"
+    r"sonar|router|auto|ocr|transcribe|translation)",
+    re.IGNORECASE,
+)
+
+
+def _is_all_zero_pricing(pricing: dict) -> bool:
+    if not pricing:
+        return False
+    prompt = pricing.get("prompt")
+    completion = pricing.get("completion")
+    if prompt is None or completion is None:
+        return False
+    for value in pricing.values():
+        if value is None or value == "":
+            continue
+        try:
+            if Decimal(str(value)) != 0:
+                return False
+        except (InvalidOperation, ValueError):
+            return False
+    return True
+
+
+def _is_suitable_free_chat_model(model: dict) -> bool:
+    """Бесплатная текстовая модель, пригодная для обычного Telegram-чата."""
+    model_id = (model.get("id") or "").strip()
+    name = (model.get("name") or "").strip()
+    if not model_id or model_id == "openrouter/free":
+        return False
+    if not _is_all_zero_pricing(model.get("pricing") or {}):
+        return False
+
+    arch = model.get("architecture") or {}
+    output_modalities = arch.get("output_modalities")
+    if output_modalities is not None:
+        if "text" not in output_modalities:
+            return False
+        if any(m != "text" for m in output_modalities):
+            return False
+    input_modalities = arch.get("input_modalities")
+    if input_modalities is not None and "text" not in input_modalities:
+        return False
+    modality = (arch.get("modality") or "").lower()
+    if modality and "->" in modality:
+        outputs = {m.strip() for m in modality.split("->", 1)[1].split("+")}
+        if outputs != {"text"}:
+            return False
+    if _NON_CHAT_MODEL_RE.search(model_id) or _NON_CHAT_MODEL_RE.search(name):
+        return False
+
+    context_length = model.get("context_length")
+    if isinstance(context_length, int) and context_length < 4096:
+        return False
+    return True
+
+
+def _free_chat_sort_key(model: dict):
+    text = f"{model.get('id', '')} {model.get('name', '')}".lower()
+    slow = any(marker in text for marker in ("thinking", "reasoning", "reasoner", ":r1", "r1-", "/r1"))
+    # Сначала быстрые не-reasoning модели, затем более новые.
+    return (1 if slow else 0, -(model.get("created") or 0))
+
+
 def fetch_dynamic_models():
-    """Возвращает актуальный список бесплатных моделей OpenRouter из API.
+    """Возвращает актуальный список бесплатных чат-моделей OpenRouter из API.
 
     None — если запрос к API не удался (тогда оставляем прошлый список).
     """
@@ -149,15 +217,14 @@ def fetch_dynamic_models():
             logger.warning("OpenRouter models API вернул статус %s", response.status_code)
             return None
         all_models = response.json().get('data', [])
-        result: list[str] = []
-        for m in all_models:
+        suitable = [m for m in all_models if _is_suitable_free_chat_model(m)]
+        suitable.sort(key=_free_chat_sort_key)
+        result = []
+        for m in suitable:
             m_id = m.get('id', '')
-            pricing = m.get('pricing', {})
-            is_free = pricing.get('prompt') == "0" and pricing.get('completion') == "0"
-            if (is_free and m_id and m_id != "openrouter/free"
-                    and m_id not in result and model_health.is_available(m_id)):
+            if m_id and m_id not in result and model_health.is_available(m_id):
                 result.append(m_id)
-        return result[:15]
+        return result[:10]
     except requests.exceptions.RequestException as e:
         logger.warning("Ошибка обновления моделей: %s", e)
         return None
@@ -199,12 +266,13 @@ def _build_model_list(selected_model: str | None, mode: str) -> list[tuple[str, 
             if (prov, m) not in models_to_try:
                 models_to_try.append((prov, m))
     else:
-        for m in current_free_or_models:
-            if ("openrouter", m) not in models_to_try:
-                models_to_try.append(("openrouter", m))
+        # Сначала Gemini (быстрые flash-lite), затем бесплатные чат-модели OpenRouter.
         for m in GEMINI_MODELS:
             if ("gemini", m) not in models_to_try:
                 models_to_try.append(("gemini", m))
+        for m in current_free_or_models:
+            if ("openrouter", m) not in models_to_try:
+                models_to_try.append(("openrouter", m))
     return models_to_try
 
 

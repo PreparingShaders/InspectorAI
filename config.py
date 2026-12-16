@@ -39,18 +39,18 @@ ALLOWED_GROUP_IDS: set[int] = {
 # ответил, используем модели Gemini.
 DEFAULT_OPENROUTER_MODELS: list[str] = []
 
+# Порядок важен: сначала быстрые и доступные Gemini, затем fallback на free OpenRouter.
 GEMINI_MODELS = [
-    'gemini-3.1-flash-lite-preview',
+    'gemini-3.5-flash-lite',
     'gemini-3.1-flash-lite',
-    'gemini-2.5-flash',
-    'gemini-flash-latest',
+    'gemini-2.5-flash-lite',
 ]
 
 NUTRITION_MODELS = [
-    'gemini-3.1-flash-lite-preview',
+    'gemini-3.5-flash-lite',
     'gemini-3.1-flash-lite',
+    'gemini-2.5-flash-lite',
     'gemini-2.5-flash',
-    'gemini-flash-latest',
     'openai/gpt-5-nano',
     'google/gemini-2.5-flash-lite',
     'qwen/qwen3-vl-235b-a22b-thinking',
