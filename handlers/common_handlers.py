@@ -16,6 +16,7 @@ from llm_service import (
     process_llm, update_model_mappings, current_free_or_models
 )
 from transcription import get_transcription_service
+from factcheck import handle_factcheck_callback
 from settings_store import save_setting
 from utils import get_model_short_name, handle_linkfix_callback
 from handlers.state import (
@@ -309,6 +310,10 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data and data.startswith("lfx:"):
         await handle_linkfix_callback(update, context)
+        return
+
+    if data and data.startswith(("fcs:", "fch:")):
+        await handle_factcheck_callback(update, context)
         return
 
     user_id = query.from_user.id

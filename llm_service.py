@@ -8,12 +8,14 @@ import os
 import re
 import time
 from collections import OrderedDict
+from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 
 import requests
 from google import genai
 from google.genai import types
 from openai import AsyncOpenAI
+from telegram import LinkPreviewOptions
 from telegram.constants import MessageLimit
 from telegram.error import BadRequest
 
@@ -23,10 +25,15 @@ from config import (
     DEFAULT_OPENROUTER_MODELS, GEMINI_MODELS, API_TIMEOUT, CHECK_WORDS, TRIGGERS,
     get_system_prompt,
 )
+from factcheck import (
+    build_factcheck_message,
+    claim_datetime_for_message,
+    validate_factcheck,
+)
 from llm_providers import GeminiProvider, OpenRouterProvider
 from streaming import StreamingResponder
 from utils import get_model_short_name, to_html
-from web_utils import get_web_context
+from web_utils import EvidenceBundle, get_web_evidence
 
 logger = logging.getLogger(__name__)
 
@@ -415,7 +422,9 @@ async def process_llm(update, context, query, selected_model=None, selected_prov
     else:
         system_instruction = get_system_prompt(mode)
 
-    streaming = _streaming_enabled() and not suppress_direct_reply
+    # Фактчек возвращает JSON, который нельзя показывать пользователю напрямую:
+    # для него отключаем стриминг и после ответа модели валидируем/рендерим HTML.
+    streaming = _streaming_enabled() and not suppress_direct_reply and mode != "inspector"
     # Черновики Telegram (sendMessageDraft) доступны только в личке (PTB 22.8+);
     # в группах стримим через editMessageText.
     use_draft = (
@@ -442,14 +451,23 @@ async def process_llm(update, context, query, selected_model=None, selected_prov
         )
 
     final_query = query
+    factcheck_sources: list[dict] = []
+    factcheck_claim_at = None
     if mode == "inspector":
         if status_msg:
             await context.bot.edit_message_text(
                 chat_id=chat_id, message_id=status_msg.message_id, text="🌐 Ищу информацию в сети..."
             )
         search_term = _extract_search_term(query)
-        web_data = await get_web_context(search_term) if search_term else None
-        if web_data:
+        evidence_bundle = await get_web_evidence(search_term) if search_term else None
+        if evidence_bundle:
+            if isinstance(evidence_bundle, EvidenceBundle):
+                web_data = evidence_bundle.context
+                factcheck_sources = list(evidence_bundle.sources or [])
+            else:
+                # Заглушки/старые вызовы могут вернуть просто строку контекста.
+                web_data = str(evidence_bundle)
+                factcheck_sources = []
             if status_msg:
                 await context.bot.edit_message_text(
                     chat_id=chat_id, message_id=status_msg.message_id, text="🧠 Анализирую данные..."
@@ -465,8 +483,17 @@ async def process_llm(update, context, query, selected_model=None, selected_prov
             evidence_block = (
                 "ПОИСК НЕ ДАЛ РЕЗУЛЬТАТОВ. Доказательств нет.\n"
                 "Не называй утверждение фейком или ложью. Вердикт должен быть "
-                "«Недостаточно данных», а в разборе объясни, каких источников не хватает."
+                "«Недостаточно данных» (insufficient), а в разборе объясни, "
+                "каких источников не хватает."
             )
+        message = getattr(update, "effective_message", None) or getattr(update, "message", None)
+        if message is not None:
+            try:
+                factcheck_claim_at = claim_datetime_for_message(
+                    message, search_term or query
+                )
+            except Exception as e:
+                logger.debug("Фактчек: не удалось определить дату утверждения: %s", e)
         final_query = (
             f"ДОКАЗАТЕЛЬСТВА ИЗ СЕТИ:\n{evidence_block}\n\n"
             f"ЗАПРОС НА ПРОВЕРКУ:\n{query}"
@@ -538,12 +565,57 @@ async def process_llm(update, context, query, selected_model=None, selected_prov
             )
         return ""
 
+    used_model_name = get_model_short_name(used_model_path, used_prov)
+    header = f"<b>{html.escape(used_prov.capitalize())}: {html.escape(used_model_name)}</b>"
+
+    if mode == "inspector":
+        result = validate_factcheck(
+            reply_text,
+            factcheck_sources,
+            claim_at=factcheck_claim_at,
+            now=datetime.now(timezone.utc),
+        )
+        logger.info(
+            "Фактчек: verdict=%s confidence=%s evidence=%d downgraded=%s reasons=%s",
+            result.verdict, result.confidence, len(result.evidence),
+            result.downgraded, result.reasons,
+        )
+        author_id = getattr(getattr(update, "effective_user", None), "id", None)
+        main_html, reply_markup = build_factcheck_message(
+            result, header, chat_id=chat_id, author_id=author_id
+        )
+        try:
+            if status_msg:
+                await context.bot.edit_message_text(
+                    chat_id=chat_id, message_id=status_msg.message_id,
+                    text=main_html, parse_mode="HTML",
+                    reply_markup=reply_markup,
+                    link_preview_options=LinkPreviewOptions(is_disabled=True),
+                )
+            else:
+                await context.bot.send_message(
+                    chat_id=chat_id, text=main_html, parse_mode="HTML",
+                    reply_markup=reply_markup, message_thread_id=thread_id,
+                    link_preview_options=LinkPreviewOptions(is_disabled=True),
+                )
+        except BadRequest as e:
+            logger.error("Не удалось отправить HTML фактчека: %s", e)
+            fallback_text = html.unescape(re.sub(r"<[^>]+>", "", main_html))[:4000]
+            if status_msg:
+                await context.bot.edit_message_text(
+                    chat_id=chat_id, message_id=status_msg.message_id,
+                    text=fallback_text,
+                )
+            else:
+                await context.bot.send_message(
+                    chat_id=chat_id, text=fallback_text, message_thread_id=thread_id,
+                )
+        return reply_text
+
     if streaming and used_model_path:
         # Финальный ответ уже отправлен/отредактирован в _try_stream
         return reply_text
 
-    used_model_name = get_model_short_name(used_model_path, used_prov)
-    header = f"<b>{html.escape(used_prov.capitalize())}: {html.escape(used_model_name)}</b>"
     formatted_body = to_html(reply_text)
 
     MAX_PART_LENGTH = MessageLimit.MAX_TEXT_LENGTH - len(header) - 100
