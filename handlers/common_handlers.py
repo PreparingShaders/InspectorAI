@@ -192,6 +192,11 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not _can_process_voice(update):
         if chat.type == "private" and user:
             await message.reply_text(AUTH_QUESTION)
+        elif chat.type in ("group", "supergroup"):
+            logger.info(
+                "Голосовое из чата %s (id=%s) пропущено: добавьте id в ALLOWED_GROUP_IDS",
+                getattr(chat, "title", "?"), chat.id,
+            )
         return
 
     duration = getattr(media, "duration", 0) or 0

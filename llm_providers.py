@@ -95,6 +95,7 @@ class GeminiProvider:
                      user_text: str, image_data: bytes | None = None) -> AsyncIterator[str]:
         contents = _history_to_gemini(history)
         contents.append(types.Content(role="user", parts=_user_parts_gemini(user_text, image_data)))
+        # В google-genai это корутина, которая возвращает асинхронный итератор.
         stream = await self.client.aio.models.generate_content_stream(
             model=model,
             contents=contents,
