@@ -534,21 +534,31 @@ def render_main_html(result: ValidatedFactCheck, model_header: str) -> str:
 
 
 def render_sources_html(result: ValidatedFactCheck, model_header: str) -> str:
+    """Развёрнутый вид: разбор остаётся на месте, источники добавляются ниже."""
     label = VERDICT_LABELS.get(result.verdict, VERDICT_LABELS["insufficient"])
     emoji = VERDICT_EMOJI.get(result.verdict, "❓")
-    parts = [
+    header_parts = [
         model_header,
         "",
-        f"{emoji} <b>{html.escape(label)}</b> · <code>{result.confidence}%</code>",
+        f"{emoji} <b>Вердикт:</b> {html.escape(label)}",
+        f"📊 <b>Уверенность:</b> <code>{result.confidence}%</code>",
         "",
-        "📚 <b>Источники:</b>",
+        "<b>Разбор:</b>",
+        to_html(result.summary[:2600]),
     ]
-    if not result.evidence:
-        parts.append("Подходящих источников не найдено.")
-        return "\n".join(parts)
+    if result.reasons:
+        header_parts.append("")
+        for reason in result.reasons:
+            header_parts.append(f"⚠️ <i>{html.escape(reason)}</i>")
+    header = "\n".join(header_parts)
 
-    total = len("\n\n".join(parts))
-    rendered = 0
+    sources_heading = "📚 <b>Источники:</b>"
+    if not result.evidence:
+        return f"{header}\n\n{sources_heading}\nПодходящих источников не найдено."
+
+    blocks: list[str] = []
+    # Ограничение Telegram — 4096 символов; оставляем запас под разметку.
+    total = len(header) + len(sources_heading) + 6
     for i, ev in enumerate(result.evidence, start=1):
         url = _safe_url_for_html(ev.get("url", ""))
         title = html.escape((ev.get("title") or ev.get("source") or "Источник")[:160])
@@ -566,14 +576,21 @@ def render_sources_html(result: ValidatedFactCheck, model_header: str) -> str:
         if quote:
             line.append(f"<blockquote>{quote}</blockquote>")
         block = "\n".join(line)
-        # Ограничение Telegram — 4096 символов; оставляем запас под разметку.
-        if total + len(block) + 2 > 3800 and rendered:
-            parts.append("<i>…и ещё источники</i>")
+        if total + len(block) + 2 > 3800:
+            if blocks:
+                blocks.append("<i>…и ещё источники</i>")
+            else:
+                # Не влезает даже первый блок с цитатой — оставляем хотя бы ссылку.
+                short = f"{i}. {link}"
+                if total + len(short) + 2 <= 3800:
+                    blocks.append(short)
             break
-        parts.append(block)
+        blocks.append(block)
         total += len(block) + 2
-        rendered += 1
-    return "\n\n".join(parts)
+
+    if not blocks:
+        return header
+    return f"{header}\n\n{sources_heading}\n\n" + "\n\n".join(blocks)
 
 
 def _show_keyboard(token: str) -> InlineKeyboardMarkup:

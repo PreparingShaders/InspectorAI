@@ -417,7 +417,11 @@ async def test_factcheck_callback_toggles_sources():
     handled = await factcheck.handle_factcheck_callback(update, MagicMock())
     assert handled is True
     call = query.edit_message_text.await_args
-    assert "Источники" in call.kwargs["text"]
+    expanded = call.kwargs["text"]
+    # При раскрытии источников разбор и вердикт остаются на месте.
+    assert "Разбор:" in expanded
+    assert "Источник опровергает утверждение." in expanded
+    assert "Источники" in expanded
     assert call.kwargs["parse_mode"] == "HTML"
     assert call.kwargs["reply_markup"].inline_keyboard[0][0].callback_data == f"fch:{token}"
 
@@ -494,3 +498,22 @@ def test_collect_results_skips_non_absolute_ddgs_links():
     ], [])
     assert len(collected) == 1
     assert collected[0]["href"] == "https://ria.ru/news/1"
+
+
+def test_render_sources_keeps_analysis_and_stays_within_telegram_limit():
+    result = factcheck.ValidatedFactCheck(
+        verdict="confirmed",
+        confidence=90,
+        summary="Важный разбор. " * 150,
+        evidence=[{
+            "title": "Очень длинный заголовок " * 10,
+            "source": "РИА Новости",
+            "url": "https://ria.ru/news/1",
+            "published_at": "2026-12-16 14:00 UTC",
+            "quote": "Длинная цитата " * 50,
+        } for _ in range(5)],
+    )
+    rendered = factcheck.render_sources_html(result, "<b>Gemini: test</b>")
+    assert "<b>Разбор:</b>" in rendered
+    assert "Важный разбор." in rendered
+    assert len(rendered) <= 4096
