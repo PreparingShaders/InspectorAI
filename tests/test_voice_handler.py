@@ -1,0 +1,98 @@
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+import config
+from handlers import common_handlers
+from transcription import TranscriptionResult
+
+
+def make_update(chat_type="supergroup", chat_id=-100, user_id=1, voice=None, audio=None):
+    media = voice if voice is not None else audio
+    message = SimpleNamespace(
+        message_id=10,
+        message_thread_id=None,
+        voice=voice,
+        audio=audio,
+        reply_text=AsyncMock(),
+    )
+    update = SimpleNamespace(
+        message=message,
+        effective_chat=SimpleNamespace(type=chat_type, id=chat_id),
+        effective_user=SimpleNamespace(id=user_id, first_name="Вася"),
+    )
+    context = SimpleNamespace(
+        bot=SimpleNamespace(
+            get_file=AsyncMock(return_value=SimpleNamespace(
+                download_as_bytearray=AsyncMock(return_value=bytearray(b"oggdata"))
+            ))
+        )
+    )
+    return update, context
+
+
+@pytest.mark.asyncio
+async def test_group_voice_transcribed_and_replied(monkeypatch):
+    monkeypatch.setattr(config, "ALLOWED_GROUP_IDS", {-100})
+    monkeypatch.setattr(common_handlers, "get_transcription_service",
+                        lambda: SimpleNamespace(transcribe=AsyncMock(
+                            return_value=TranscriptionResult("hello <world>", "привет <мир>", "en"))))
+    handle_group = AsyncMock()
+    monkeypatch.setattr(common_handlers, "handle_group", handle_group)
+
+    voice = SimpleNamespace(file_id="f1", file_unique_id="u1", duration=30, file_size=1000)
+    update, context = make_update(voice=voice)
+    await common_handlers.handle_voice(update, context)
+
+    update.message.reply_text.assert_awaited_once()
+    text = update.message.reply_text.await_args.args[0]
+    assert "hello &lt;world&gt;" in text
+    assert "привет &lt;мир&gt;" in text
+    assert update.message.reply_text.await_args.kwargs["reply_to_message_id"] == 10
+    handle_group.assert_awaited_once()
+    assert handle_group.await_args.kwargs["voice_text"] == "hello <world>"
+
+
+@pytest.mark.asyncio
+async def test_voice_limits_and_whitelist(monkeypatch):
+    monkeypatch.setattr(config, "ALLOWED_GROUP_IDS", {-100})
+    transcribe = AsyncMock()
+    monkeypatch.setattr(common_handlers, "get_transcription_service",
+                        lambda: SimpleNamespace(transcribe=transcribe))
+
+    long_voice = SimpleNamespace(file_id="f2", file_unique_id="u2", duration=301, file_size=100)
+    update, context = make_update(voice=long_voice)
+    await common_handlers.handle_voice(update, context)
+    assert "лимит" in update.message.reply_text.await_args.args[0].lower() or "Лимит" in update.message.reply_text.await_args.args[0]
+    assert not transcribe.called
+
+    big_voice = SimpleNamespace(file_id="f3", file_unique_id="u3", duration=10, file_size=config.MAX_AUDIO_BYTES + 1)
+    update, context = make_update(voice=big_voice)
+    await common_handlers.handle_voice(update, context)
+    assert "большой" in update.message.reply_text.await_args.args[0].lower()
+    assert not transcribe.called
+
+    # чат не в whitelist — молчим
+    voice = SimpleNamespace(file_id="f4", file_unique_id="u4", duration=10, file_size=100)
+    update, context = make_update(chat_id=-999, voice=voice)
+    await common_handlers.handle_voice(update, context)
+    assert not update.message.reply_text.called
+    assert not transcribe.called
+
+
+@pytest.mark.asyncio
+async def test_audio_file_supported(monkeypatch):
+    monkeypatch.setattr(config, "ALLOWED_GROUP_IDS", {123})
+    transcribe = AsyncMock(return_value=TranscriptionResult("audio text"))
+    monkeypatch.setattr(common_handlers, "get_transcription_service",
+                        lambda: SimpleNamespace(transcribe=transcribe))
+    monkeypatch.setattr(common_handlers, "handle_group", AsyncMock())
+
+    audio = SimpleNamespace(file_id="a1", file_unique_id="au1", duration=20, file_size=1000,
+                            mime_type="audio/mpeg")
+    update, context = make_update(chat_type="group", chat_id=123, audio=audio)
+    await common_handlers.handle_voice(update, context)
+
+    assert transcribe.await_args.args[1] == "audio/mpeg"
+    assert "audio text" in update.message.reply_text.await_args.args[0]

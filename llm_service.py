@@ -1,30 +1,37 @@
-#llm_service
-import re
+# llm_service
+from __future__ import annotations
+
+import asyncio
+import html
+import logging
+import os
+import time
+from collections import OrderedDict
+
 import requests
-import base64
-from openai import OpenAI
 from google import genai
 from google.genai import types
-from google.genai.types import Content
-from collections import defaultdict
+from openai import AsyncOpenAI
+from telegram.constants import MessageLimit
 from telegram.error import BadRequest
-import html
-import logging # Import the logging module
-from telegram.constants import MessageLimit # Импортируем лимит сообщений Telegram
 
+import config
 from config import (
     GEMINI_API_KEY, OPEN_ROUTER_API_KEY, WORKER_URL, NUTRITION_MODELS,
-    SYSTEM_PROMPT_INSPECTOR, SYSTEM_PROMPT_CHAT, SYSTEM_PROMPT_NUTRITION,
-    DEFAULT_OPENROUTER_MODELS, GEMINI_MODELS, API_TIMEOUT
+    DEFAULT_OPENROUTER_MODELS, GEMINI_MODELS, API_TIMEOUT, get_system_prompt,
 )
+from llm_providers import GeminiProvider, OpenRouterProvider
+from streaming import StreamingResponder
+from utils import get_model_short_name, to_html
 from web_utils import get_web_context
-from utils import to_html, get_model_short_name
 
-# --- Инициализация клиентов ---
-or_client = OpenAI(
+logger = logging.getLogger(__name__)
+
+# --- Инициализация клиентов (асинхронные; сеть не трогаем при импорте) ---
+or_client = AsyncOpenAI(
     api_key=OPEN_ROUTER_API_KEY,
     base_url=f"{WORKER_URL}/v1",
-    timeout=API_TIMEOUT
+    timeout=API_TIMEOUT,
 )
 gemini_client = genai.Client(
     api_key=GEMINI_API_KEY,
@@ -36,8 +43,99 @@ current_free_or_models = DEFAULT_OPENROUTER_MODELS.copy()
 GEMINI_MODEL_BY_ID = {}
 OPENROUTER_MODEL_BY_ID = {}
 NUTRITION_MODEL_BY_ID = {}
-chat_histories = defaultdict(list)
-BLACKLISTED_MODELS = set()
+
+
+class ChatHistoryStore:
+    """История чата с TTL и ограничением размера (roadmap §3.2)."""
+
+    def __init__(self, ttl_seconds: float = 7200, max_messages: int = 6, max_chats: int = 500):
+        self.ttl_seconds = ttl_seconds
+        self.max_messages = max_messages
+        self.max_chats = max_chats
+        self._data: OrderedDict[int, dict] = OrderedDict()
+
+    def get(self, chat_id: int) -> list[dict]:
+        entry = self._data.get(chat_id)
+        if not entry:
+            return []
+        if time.monotonic() - entry["updated_at"] > self.ttl_seconds:
+            self._data.pop(chat_id, None)
+            return []
+        self._data.move_to_end(chat_id)
+        return [dict(m) for m in entry["messages"]]
+
+    def append(self, chat_id: int, role: str, text: str) -> None:
+        now = time.monotonic()
+        entry = self._data.get(chat_id)
+        if not entry or now - entry["updated_at"] > self.ttl_seconds:
+            entry = {"messages": [], "updated_at": now}
+        entry["messages"].append({"role": role, "text": text})
+        entry["messages"] = entry["messages"][-self.max_messages:]
+        entry["updated_at"] = now
+        self._data[chat_id] = entry
+        self._data.move_to_end(chat_id)
+        while len(self._data) > self.max_chats:
+            self._data.popitem(last=False)
+
+    def prune(self) -> None:
+        now = time.monotonic()
+        expired = [cid for cid, e in self._data.items() if now - e["updated_at"] > self.ttl_seconds]
+        for cid in expired:
+            self._data.pop(cid, None)
+
+
+chat_histories = ChatHistoryStore()
+
+
+class ModelHealth:
+    """Короткий cooldown для проблемных моделей вместо вечного blacklist."""
+
+    def __init__(self):
+        self._blocked_until: dict[str, float] = {}
+        self._reasons: dict[str, str] = {}
+
+    def is_available(self, model: str) -> bool:
+        until = self._blocked_until.get(model)
+        if until is None:
+            return True
+        if time.monotonic() >= until:
+            self._blocked_until.pop(model, None)
+            self._reasons.pop(model, None)
+            return True
+        return False
+
+    def mark_failure(self, model: str, error: Exception) -> None:
+        text = str(error).lower()
+        permanent_markers = [
+            "401", "402", "403", "404", "model_not_found", "billing",
+            "insufficient_quota", "invalid_api_key", "not found",
+        ]
+        if any(marker in text for marker in permanent_markers):
+            ttl = 3600.0
+        else:
+            ttl = 30.0
+        self._blocked_until[model] = time.monotonic() + ttl
+        self._reasons[model] = str(error)[:200]
+
+    def mark_success(self, model: str) -> None:
+        self._blocked_until.pop(model, None)
+        self._reasons.pop(model, None)
+
+
+model_health = ModelHealth()
+
+
+def _is_transient_error(error: Exception) -> bool:
+    text = str(error).lower()
+    if any(m in text for m in ["401", "402", "403", "404", "model_not_found", "billing",
+                               "insufficient_quota", "invalid_api_key", "not found"]):
+        return False
+    status = getattr(error, "status_code", None)
+    if status in (408, 409, 429, 500, 502, 503, 504):
+        return True
+    return any(m in text for m in ["timeout", "timed out", "429", "500", "502", "503", "504",
+                                   "connection", "temporar", "rate limit"])
+
 
 def fetch_dynamic_models():
     url = "https://openrouter.ai/api/v1/models"
@@ -51,12 +149,13 @@ def fetch_dynamic_models():
                 pricing = m.get('pricing', {})
                 is_free = pricing.get('prompt') == "0" and pricing.get('completion') == "0"
                 if is_free and m_id not in result and m_id != "openrouter/free":
-                    if m_id not in BLACKLISTED_MODELS:
+                    if model_health.is_available(m_id):
                         result.append(m_id)
             return result[:15]
     except requests.exceptions.RequestException as e:
-        logging.warning(f"Ошибка обновления моделей: {e}")
+        logger.warning("Ошибка обновления моделей: %s", e)
     return DEFAULT_OPENROUTER_MODELS
+
 
 def update_model_mappings():
     global current_free_or_models, OPENROUTER_MODEL_BY_ID, NUTRITION_MODEL_BY_ID, GEMINI_MODEL_BY_ID
@@ -66,7 +165,7 @@ def update_model_mappings():
         OPENROUTER_MODEL_BY_ID.clear()
         for i, m in enumerate(current_free_or_models):
             OPENROUTER_MODEL_BY_ID[str(i + 100)] = m
-    
+
     GEMINI_MODEL_BY_ID.clear()
     for i, m in enumerate(GEMINI_MODELS):
         GEMINI_MODEL_BY_ID[str(i)] = m
@@ -75,39 +174,15 @@ def update_model_mappings():
     for i, m in enumerate(NUTRITION_MODELS):
         NUTRITION_MODEL_BY_ID[str(i + 200)] = m
 
-# Вызываем один раз при старте
-update_model_mappings()
 
-async def process_llm(update, context, query, selected_model=None, selected_provider=None, thread_id=None, mode="chat", image_data=None, suppress_direct_reply=False, system_prompt_override: str | None = None):
-    chat_id = update.effective_chat.id
+def _get_provider(prov: str):
+    if prov == "gemini":
+        return GeminiProvider(gemini_client)
+    return OpenRouterProvider(or_client)
 
-    if system_prompt_override:
-        system_instruction = system_prompt_override
-    elif mode == "inspector": system_instruction = SYSTEM_PROMPT_INSPECTOR
-    elif mode == "nutrition": system_instruction = SYSTEM_PROMPT_NUTRITION
-    else: system_instruction = SYSTEM_PROMPT_CHAT
 
-    status_msg = None
-    if not suppress_direct_reply:
-        status_text = "⚡️ Думаю..."
-        if mode == "inspector": status_text = "🔍 Проверяю факты..."
-        elif mode == "nutrition": status_text = "🥗 Считаю КБЖУ..."
-        status_msg = await context.bot.send_message(chat_id=chat_id, text=status_text, message_thread_id=thread_id)
-
-    final_query = query
-    if mode == "inspector" and status_msg:
-        await context.bot.edit_message_text(chat_id=chat_id, message_id=status_msg.message_id, text="🌐 Ищу информацию в сети...")
-        search_term = query.replace("ОБЪЕКТ ПРОВЕРКИ:", "").split("\n\nВОПРОС:")[0].strip()
-        web_data = await get_web_context(search_term)
-        if web_data:
-            await context.bot.edit_message_text(chat_id=chat_id, message_id=status_msg.message_id, text="🧠 Анализирую данные...")
-            final_query = f"ДАННЫЕ ИЗ СЕТИ:\n{web_data}\n\nЗАПРОС:\n{query}"
-
-    history = chat_histories[chat_id]
-    history.append(Content(role="user", parts=[types.Part(text=query or "[Фото]")]))
-    chat_histories[chat_id] = history[-6:]
-
-    models_to_try = []
+def _build_model_list(selected_model: str | None, mode: str) -> list[tuple[str, str]]:
+    models_to_try: list[tuple[str, str]] = []
     if selected_model:
         prov = "openrouter" if "/" in selected_model else "gemini"
         models_to_try.append((prov, selected_model))
@@ -115,130 +190,259 @@ async def process_llm(update, context, query, selected_model=None, selected_prov
     if mode == "nutrition":
         for m in NUTRITION_MODELS:
             prov = "openrouter" if "/" in m else "gemini"
-            if (prov, m) not in models_to_try: models_to_try.append((prov, m))
+            if (prov, m) not in models_to_try:
+                models_to_try.append((prov, m))
     else:
         for m in current_free_or_models:
-            if ("openrouter", m) not in models_to_try: models_to_try.append(("openrouter", m))
+            if ("openrouter", m) not in models_to_try:
+                models_to_try.append(("openrouter", m))
         for m in GEMINI_MODELS:
-            if ("gemini", m) not in models_to_try: models_to_try.append(("gemini", m))
+            if ("gemini", m) not in models_to_try:
+                models_to_try.append(("gemini", m))
+    return models_to_try
 
+
+def _streaming_enabled() -> bool:
+    return os.getenv("STREAMING_ENABLED", "0").lower() in ("1", "true", "yes", "on")
+
+
+async def _try_complete(prov: str, model: str, system_instruction: str, history: list[dict],
+                        query: str, image_data: bytes | None) -> str | None:
+    provider = _get_provider(prov)
+    started = time.perf_counter()
+    for attempt in range(2):
+        try:
+            reply = await provider.complete(model, system_instruction, history, query, image_data)
+            elapsed = time.perf_counter() - started
+            if reply:
+                model_health.mark_success(model)
+                logger.info("LLM %s/%s ответил за %.2fs", prov, model, elapsed)
+            return reply
+        except Exception as e:
+            if attempt == 0 and _is_transient_error(e):
+                logger.warning("Временная ошибка %s/%s, повтор: %s", prov, model, e)
+                await asyncio.sleep(0.5)
+                continue
+            model_health.mark_failure(model, e)
+            logger.error("Ошибка %s/%s: %s", prov, model, e)
+            return None
+    return None
+
+
+async def _try_stream(update, context, status_msg, prov: str, model: str, system_instruction: str,
+                      history: list[dict], query: str, image_data: bytes | None,
+                      header: str, chat_id: int, thread_id: int | None) -> tuple[str | None, bool]:
+    """Пробует потоковую генерацию. Возвращает (ответ, был_ли_первый_токен)."""
+    provider = _get_provider(prov)
+    started = time.perf_counter()
+    try:
+        gen = provider.stream(model, system_instruction, history, query, image_data)
+        try:
+            first = await gen.__anext__()
+        except StopAsyncIteration:
+            return None, False
+    except Exception as e:
+        model_health.mark_failure(model, e)
+        logger.error("Ошибка стрима %s/%s: %s", prov, model, e)
+        return None, False
+
+    responder = StreamingResponder(
+        context.bot, chat_id=chat_id, thread_id=thread_id,
+        message_id=getattr(status_msg, "message_id", None) if status_msg else None,
+        use_draft=False,
+    )
+    if status_msg is None:
+        await responder.start()
+    accumulator = [first]
+    await responder.add_text(first)
+    try:
+        async for chunk in gen:
+            if chunk:
+                accumulator.append(chunk)
+                await responder.add_text(chunk)
+    except Exception as e:
+        model_health.mark_failure(model, e)
+        logger.error("Поток %s/%s оборвался: %s", prov, model, e)
+        partial = "".join(accumulator)
+        await responder.finalize(html.escape(partial) + "\n\n<i>⚠️ Ответ оборвался, попробуйте повторить.</i>")
+        return partial, True
+
+    reply_text = "".join(accumulator)
+    elapsed = time.perf_counter() - started
+    model_health.mark_success(model)
+    logger.info("LLM(stream) %s/%s ответил за %.2fs", prov, model, elapsed)
+    await responder.finalize(f"{header}\n\n{to_html(reply_text)}")
+    return reply_text, True
+
+
+async def process_llm(update, context, query, selected_model=None, selected_provider=None,
+                      thread_id=None, mode="chat", image_data=None,
+                      suppress_direct_reply=False, system_prompt_override: str | None = None):
+    chat_id = update.effective_chat.id
+
+    if system_prompt_override:
+        system_instruction = system_prompt_override
+    else:
+        system_instruction = get_system_prompt(mode)
+
+    status_msg = None
+    if not suppress_direct_reply:
+        status_text = "⚡️ Думаю..."
+        if mode == "inspector":
+            status_text = "🔍 Проверяю факты..."
+        elif mode == "nutrition":
+            status_text = "🥗 Считаю КБЖУ..."
+        status_msg = await context.bot.send_message(
+            chat_id=chat_id, text=status_text, message_thread_id=thread_id
+        )
+
+    final_query = query
+    if mode == "inspector" and status_msg:
+        await context.bot.edit_message_text(
+            chat_id=chat_id, message_id=status_msg.message_id, text="🌐 Ищу информацию в сети..."
+        )
+        search_term = (query or "").replace("ОБЪЕКТ ПРОВЕРКИ:", "").split("\n\nВОПРОС:")[0].strip()
+        web_data = await get_web_context(search_term)
+        if web_data:
+            await context.bot.edit_message_text(
+                chat_id=chat_id, message_id=status_msg.message_id, text="🧠 Анализирую данные..."
+            )
+            final_query = f"ДАННЫЕ ИЗ СЕТИ:\n{web_data}\n\nЗАПРОС:\n{query}"
+
+    history_before = chat_histories.get(chat_id)
+    chat_histories.append(chat_id, "user", query or "[Фото]")
+
+    models_to_try = _build_model_list(selected_model, mode)
     reply_text, used_model_path, used_prov = None, None, None
+    streaming = _streaming_enabled() and not suppress_direct_reply
+
     for prov, m_path in models_to_try:
-        if m_path in BLACKLISTED_MODELS: continue
+        if not model_health.is_available(m_path):
+            continue
         try:
             if status_msg:
                 name_short = get_model_short_name(m_path, prov)
-                await context.bot.edit_message_text(chat_id=chat_id, message_id=status_msg.message_id, text=f"🔄 Пробую {prov}: {name_short}...")
+                await context.bot.edit_message_text(
+                    chat_id=chat_id, message_id=status_msg.message_id,
+                    text=f"🔄 Пробую {prov}: {name_short}...",
+                )
+        except BadRequest:
+            pass
 
-            if prov == "gemini":
-                user_parts = [types.Part(text=final_query)]
-                if image_data: user_parts.insert(0, types.Part(inline_data=types.Blob(mime_type="image/jpeg", data=image_data)))
-                contents = [Content(role="model", parts=[types.Part(text=system_instruction)])] + chat_histories[chat_id][:-1]
-                contents.append(Content(role="user", parts=user_parts))
-                resp = gemini_client.models.generate_content(model=m_path, contents=contents)
-                reply_text = resp.text
-            else: # openrouter
-                messages = [{"role": "system", "content": system_instruction}]
-                for h in chat_histories[chat_id][:-1]: messages.append({"role": "user" if h.role == "user" else "assistant", "content": h.parts[0].text})
-                user_content = [{"type": "text", "text": final_query}]
-                if image_data:
-                    img_b64 = base64.b64encode(image_data).decode('utf-8')
-                    user_content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"}})
-                messages.append({"role": "user", "content": user_content})
-                resp = or_client.chat.completions.create(model=m_path, messages=messages, temperature=0.7)
-                reply_text = resp.choices[0].message.content
-
+        if streaming:
+            used_model_name = get_model_short_name(m_path, prov)
+            header = f"<b>{html.escape(prov.capitalize())}: {html.escape(used_model_name)}</b>"
+            reply_text, got_token = await _try_stream(
+                update, context, status_msg, prov, m_path, system_instruction,
+                history_before, final_query, image_data, header, chat_id, thread_id,
+            )
+            if got_token:
+                used_model_path, used_prov = m_path, prov
+                break
             if reply_text:
                 used_model_path, used_prov = m_path, prov
-                chat_histories[chat_id].append(Content(role="model", parts=[types.Part(text=reply_text)]))
                 break
-        except Exception as e:
-            logging.error(f"Ошибка {m_path}: {e}")
-            if any(code in str(e) for code in ["404", "401", "model_not_found", "billing", "insufficient_quota"]):
-                BLACKLISTED_MODELS.add(m_path)
+            continue
 
-    if suppress_direct_reply:
-        if status_msg: await context.bot.delete_message(chat_id=chat_id, message_id=status_msg.message_id)
-        return reply_text, used_model_path
+        reply_text = await _try_complete(
+            prov, m_path, system_instruction, history_before, final_query, image_data
+        )
+        if reply_text:
+            used_model_path, used_prov = m_path, prov
+            break
 
     if reply_text:
-        used_model_name = get_model_short_name(used_model_path, used_prov)
-        header = f"<b>{html.escape(used_prov.capitalize())}: {html.escape(used_model_name)}</b>"
-        formatted_body = to_html(reply_text)
+        chat_histories.append(chat_id, "model", reply_text)
 
-        # Telegram's message limit is 4096 characters.
-        # Резервируем место для заголовка и текста продолжения.
-        MAX_PART_LENGTH = MessageLimit.MAX_TEXT_LENGTH - len(header) - 100 
-
-        message_parts = []
-        current_part_lines = []
-        current_part_length = 0
-
-        lines = formatted_body.split('\n')
-
-        for line in lines:
-            # Если добавление текущей строки превышает лимит, и у нас уже есть контент в current_part_lines
-            if current_part_length + len(line) + 1 > MAX_PART_LENGTH and current_part_lines: # +1 для переноса строки
-                message_parts.append('\n'.join(current_part_lines))
-                current_part_lines = [line]
-                current_part_length = len(line) + 1
-            else:
-                current_part_lines.append(line)
-                current_part_length += len(line) + 1
-
-        if current_part_lines:
-            message_parts.append('\n'.join(current_part_lines))
-
-        # Обработка случаев, когда одна часть все еще слишком длинная (например, очень длинная строка без переносов)
-        final_message_parts = []
-        for part in message_parts:
-            if len(part) > MAX_PART_LENGTH:
-                # Если часть все еще слишком длинная, обрезаем ее.
-                # Это может нарушить HTML-теги, но это крайняя мера.
-                truncated_part = part[:MAX_PART_LENGTH - 50] + "<i>... (обрезано)</i>"
-                final_message_parts.append(truncated_part)
-            else:
-                final_message_parts.append(part)
-
-        # Отправляем первую часть, редактируя статусное сообщение
-        if final_message_parts:
-            first_part_content = final_message_parts[0]
-            if len(final_message_parts) > 1:
-                first_part_content += "\n\n<i>(Продолжение следует...)</i>"
-            
-            try:
-                await context.bot.edit_message_text(chat_id=chat_id, message_id=status_msg.message_id, text=f"{header}\n\n{first_part_content}", parse_mode="HTML")
-            except BadRequest as e:
-                logging.error(f"Не удалось отредактировать сообщение с первой частью (HTML): {e}")
-                # Fallback на обычный текст, если HTML не сработал для первой части
-                plain_text_fallback = f"{header}\n\n{reply_text[:MAX_PART_LENGTH - len(header) - 100]}..."
-                await context.bot.edit_message_text(chat_id=chat_id, message_id=status_msg.message_id, text=plain_text_fallback)
-
-
-            # Отправляем последующие части как новые сообщения
-            for i in range(1, len(final_message_parts)):
-                part_content = final_message_parts[i]
-                if i < len(final_message_parts) - 1:
-                    part_content += "\n\n<i>(Продолжение...)</i>"
-                
-                try:
-                    await context.bot.send_message(chat_id=chat_id, text=part_content, parse_mode="HTML", message_thread_id=thread_id)
-                except BadRequest as e:
-                    logging.error(f"Не удалось отправить последующую часть сообщения (HTML): {e}")
-                    # Fallback для последующих частей
-                    # Здесь мы берем часть из исходного reply_text, чтобы избежать проблем с HTML-парсингом
-                    start_idx = i * (MAX_PART_LENGTH - 50) # Приблизительное смещение
-                    end_idx = (i + 1) * (MAX_PART_LENGTH - 50)
-                    plain_text_fallback = f"<i>(Часть {i+1} ответа)</i>\n\n{reply_text[start_idx:end_idx]}..."
-                    await context.bot.send_message(chat_id=chat_id, text=plain_text_fallback, message_thread_id=thread_id)
-
-        else:
-            # Контент не сгенерирован
-            if status_msg:
-                await context.bot.edit_message_text(chat_id=chat_id, message_id=status_msg.message_id, text="😔 Не удалось получить ответ от моделей. Попробуйте позже.")
-
-    else:
+    if suppress_direct_reply:
         if status_msg:
-            await context.bot.edit_message_text(chat_id=chat_id, message_id=status_msg.message_id, text="😔 Не удалось получить ответ от моделей. Попробуйте позже.")
+            try:
+                await context.bot.delete_message(chat_id=chat_id, message_id=status_msg.message_id)
+            except Exception:
+                pass
+        return reply_text, used_model_path
+
+    if not reply_text:
+        if status_msg:
+            await context.bot.edit_message_text(
+                chat_id=chat_id, message_id=status_msg.message_id,
+                text="😔 Не удалось получить ответ от моделей. Попробуйте позже.",
+            )
+        return ""
+
+    if streaming and used_model_path:
+        # Финальный ответ уже отправлен/отредактирован в _try_stream
+        return reply_text
+
+    used_model_name = get_model_short_name(used_model_path, used_prov)
+    header = f"<b>{html.escape(used_prov.capitalize())}: {html.escape(used_model_name)}</b>"
+    formatted_body = to_html(reply_text)
+
+    MAX_PART_LENGTH = MessageLimit.MAX_TEXT_LENGTH - len(header) - 100
+    message_parts: list[str] = []
+    current_part_lines: list[str] = []
+    current_part_length = 0
+
+    for line in formatted_body.split('\n'):
+        if current_part_length + len(line) + 1 > MAX_PART_LENGTH and current_part_lines:
+            message_parts.append('\n'.join(current_part_lines))
+            current_part_lines = [line]
+            current_part_length = len(line) + 1
+        else:
+            current_part_lines.append(line)
+            current_part_length += len(line) + 1
+    if current_part_lines:
+        message_parts.append('\n'.join(current_part_lines))
+
+    final_message_parts = []
+    for part in message_parts:
+        if len(part) > MAX_PART_LENGTH:
+            final_message_parts.append(part[:MAX_PART_LENGTH - 50] + "<i>... (обрезано)</i>")
+        else:
+            final_message_parts.append(part)
+
+    if not final_message_parts:
+        if status_msg:
+            await context.bot.edit_message_text(
+                chat_id=chat_id, message_id=status_msg.message_id,
+                text="😔 Не удалось получить ответ от моделей. Попробуйте позже.",
+            )
+        return reply_text or ""
+
+    first_part_content = final_message_parts[0]
+    if len(final_message_parts) > 1:
+        first_part_content += "\n\n<i>(Продолжение следует...)</i>"
+
+    try:
+        await context.bot.edit_message_text(
+            chat_id=chat_id, message_id=status_msg.message_id,
+            text=f"{header}\n\n{first_part_content}", parse_mode="HTML",
+        )
+    except BadRequest as e:
+        logger.error("Не удалось отредактировать сообщение с первой частью (HTML): %s", e)
+        plain_text_fallback = f"{header}\n\n{reply_text[:MAX_PART_LENGTH - len(header) - 100]}..."
+        try:
+            await context.bot.edit_message_text(
+                chat_id=chat_id, message_id=status_msg.message_id, text=plain_text_fallback
+            )
+        except BadRequest as e2:
+            logger.error("Fallback plain text тоже не сработал: %s", e2)
+
+    for i in range(1, len(final_message_parts)):
+        part_content = final_message_parts[i]
+        if i < len(final_message_parts) - 1:
+            part_content += "\n\n<i>(Продолжение...)</i>"
+        try:
+            await context.bot.send_message(
+                chat_id=chat_id, text=part_content, parse_mode="HTML", message_thread_id=thread_id
+            )
+        except BadRequest as e:
+            logger.error("Не удалось отправить последующую часть сообщения (HTML): %s", e)
+            start_idx = i * (MAX_PART_LENGTH - 50)
+            end_idx = (i + 1) * (MAX_PART_LENGTH - 50)
+            plain_text_fallback = f"<i>(Часть {i+1} ответа)</i>\n\n{reply_text[start_idx:end_idx]}..."
+            await context.bot.send_message(
+                chat_id=chat_id, text=plain_text_fallback, message_thread_id=thread_id
+            )
 
     return reply_text or ""

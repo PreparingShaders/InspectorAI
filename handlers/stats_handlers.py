@@ -13,7 +13,7 @@ from telegram.ext import (
 
 from full_stat_analyzer import get_data_for_full_analysis, _calculate_bmr
 from llm_service import process_llm
-from config import SYSTEM_PROMPT_FULL_ANALYSIS
+from config import get_system_prompt_full_analysis
 from handlers.state import authorized_users, user_selected_model
 from handlers.base import get_main_keyboard
 from nutrition import get_user_profile, update_user_profile, calculate_nutrition_plan
@@ -219,7 +219,7 @@ async def process_analysis(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             update, context, prompt,
             selected_model=user_selected_model.get(user_id),
             mode="chat",
-            system_prompt_override=SYSTEM_PROMPT_FULL_ANALYSIS
+            system_prompt_override=get_system_prompt_full_analysis()
         )
     except Exception as e:
         logging.error(f"Ошибка при создании полного анализа для user_id {user_id}: {e}", exc_info=True)

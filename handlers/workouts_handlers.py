@@ -8,7 +8,7 @@ from operator import itemgetter
 from datetime import datetime, timedelta
 
 from handlers.state import authorized_users
-from config import AUTH_QUESTION, SYSTEM_PROMPT_TRAINER
+from config import AUTH_QUESTION, get_system_prompt_trainer
 from handlers.base import cancel_conversation
 from llm_service import process_llm
 from workouts import (
@@ -1119,12 +1119,11 @@ async def end_workout_session(update: Update, context: ContextTypes.DEFAULT_TYPE
     if not all_logged_sets:
         summary_lines.append("Не было записано ни одного подхода.")
     else:
-        # Group sets by exercise_id
-        grouped_by_exercise = groupby(sorted(all_logged_sets, key=itemgetter('exercise_id')), key=itemgetter('exercise_id'))
+        # Group sets by exercise name (id может стать NULL после удаления упражнения)
+        grouped_by_exercise = groupby(sorted(all_logged_sets, key=itemgetter('exercise_name')), key=itemgetter('exercise_name'))
         
-        for exercise_id, sets_group in grouped_by_exercise:
+        for exercise_name, sets_group in grouped_by_exercise:
             sets = list(sets_group)
-            exercise_name = sets[0]['exercise_name']
             summary_lines.append(f"\n<b>{html.escape(exercise_name)}</b>")
             for s in sorted(sets, key=itemgetter('set_number')):
                 formatted_weight = f"{s['weight']:.1f}".rstrip('0').rstrip('.') or "0"
@@ -1262,7 +1261,7 @@ async def analyze_exercise_progress(update: Update, context: ContextTypes.DEFAUL
     
     prompt = "\n".join(prompt_lines)
     
-    await process_llm(update, context, prompt, mode="chat", system_prompt_override=SYSTEM_PROMPT_TRAINER)
+    await process_llm(update, context, prompt, mode="chat", system_prompt_override=get_system_prompt_trainer())
 
 add_workout_conversation_handler = ConversationHandler(
     entry_points=[CallbackQueryHandler(start_add_workout, pattern='^workouts_add$')],

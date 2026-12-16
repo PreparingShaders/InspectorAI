@@ -2,13 +2,16 @@ import sqlite3
 import logging
 from datetime import datetime
 
+from paths import WORKOUTS_DB
+
 # --- Настройки Базы Данных ---
-DB_NAME = "workouts.db"
+DB_NAME = WORKOUTS_DB
 
 def get_db_connection():
     """Создает и возвращает соединение с БД. Позволяет обращаться к колонкам по имени."""
     conn = sqlite3.connect(DB_NAME)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
     return conn
 
 def init_db():
@@ -56,6 +59,7 @@ def init_db():
                     logged_set_id INTEGER PRIMARY KEY AUTOINCREMENT,
                     logged_workout_id INTEGER NOT NULL,
                     exercise_id INTEGER, -- Может быть NULL, если упражнение было удалено из шаблона
+                    exercise_name TEXT, -- Сохраняем имя на случай удаления упражнения
                     set_number INTEGER NOT NULL,
                     weight REAL NOT NULL,
                     reps_performed INTEGER NOT NULL,
@@ -64,6 +68,15 @@ def init_db():
                     FOREIGN KEY (exercise_id) REFERENCES exercises (exercise_id) ON DELETE SET NULL
                 )
             """)
+            # Миграция: сохраняем имя упражнения в логе подходов
+            columns = {row[1] for row in cursor.execute("PRAGMA table_info(logged_sets)").fetchall()}
+            if "exercise_name" not in columns:
+                cursor.execute("ALTER TABLE logged_sets ADD COLUMN exercise_name TEXT")
+                cursor.execute(
+                    """UPDATE logged_sets
+                       SET exercise_name = (SELECT name FROM exercises WHERE exercises.exercise_id = logged_sets.exercise_id)
+                       WHERE exercise_name IS NULL"""
+                )
             conn.commit()
             logging.info("База данных 'workouts.db' успешно инициализирована/обновлена.")
     except sqlite3.Error as e:
@@ -205,14 +218,20 @@ def end_logged_workout(logged_workout_id: int, end_time: datetime):
         conn.commit()
 
 def add_logged_set(
-    logged_workout_id: int, exercise_id: int | None, set_number: int, weight: float, reps_performed: int
+    logged_workout_id: int, exercise_id: int | None, set_number: int, weight: float, reps_performed: int,
+    exercise_name: str | None = None,
 ) -> int:
     """Добавляет запись о выполненном подходе и возвращает его ID."""
     with get_db_connection() as conn:
         cursor = conn.cursor()
+        if exercise_name is None and exercise_id is not None:
+            row = conn.execute(
+                "SELECT name FROM exercises WHERE exercise_id = ?", (exercise_id,)
+            ).fetchone()
+            exercise_name = row[0] if row else None
         cursor.execute(
-            "INSERT INTO logged_sets (logged_workout_id, exercise_id, set_number, weight, reps_performed) VALUES (?, ?, ?, ?, ?)",
-            (logged_workout_id, exercise_id, set_number, weight, reps_performed)
+            "INSERT INTO logged_sets (logged_workout_id, exercise_id, exercise_name, set_number, weight, reps_performed) VALUES (?, ?, ?, ?, ?, ?)",
+            (logged_workout_id, exercise_id, exercise_name, set_number, weight, reps_performed)
         )
         conn.commit()
         return cursor.lastrowid
@@ -221,7 +240,7 @@ def get_logged_set_by_id(logged_set_id: int) -> dict | None:
     """Возвращает данные конкретного выполненного подхода по его ID."""
     with get_db_connection() as conn:
         cursor = conn.execute(
-            "SELECT logged_set_id, logged_workout_id, exercise_id, set_number, weight, reps_performed FROM logged_sets WHERE logged_set_id = ?",
+            "SELECT logged_set_id, logged_workout_id, exercise_id, exercise_name, set_number, weight, reps_performed FROM logged_sets WHERE logged_set_id = ?",
             (logged_set_id,)
         )
         row = cursor.fetchone()
@@ -247,7 +266,7 @@ def get_all_logged_sets_for_workout(logged_workout_id: int) -> list[dict]:
                 ls.weight,
                 ls.reps_performed,
                 ls.exercise_id,
-                e.name as exercise_name,
+                COALESCE(ls.exercise_name, e.name, 'Удалённое упражнение') as exercise_name,
                 e.order_in_workout
             FROM
                 logged_sets ls
@@ -379,4 +398,4 @@ def get_exercise_progression(user_id: int, exercise_id: int) -> list[dict]:
 if __name__ == '__main__':
     logging.basicConfig(level=logging.INFO)
     init_db()
-    print("Файл workouts.py выполнен. База данных 'workouts.db' должна быть готова.")
+    logging.info("Файл workouts.py выполнен. База данных 'workouts.db' готова.")

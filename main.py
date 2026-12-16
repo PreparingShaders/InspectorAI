@@ -34,11 +34,14 @@ from handlers.workouts_handlers import (
 from handlers.stats_handlers import full_stat_conversation_handler
 
 from llm_service import update_model_mappings
-from utils import handle_voice_transcription, link_fixer_logic
+from utils import link_fixer_logic
 from nutrition import init_db as init_nutrition_db
 from workouts import init_db as init_workouts_db
-from telegram.ext import CommandHandler
-from handlers.common_handlers import hide_menu  # Путь зависит от того, куда ты положил функцию
+from finance import init_db as init_finance_db
+from concurrency import PerChatUpdateProcessor
+from backup import make_backups
+from handlers.state import load_user_settings
+from handlers.common_handlers import hide_menu
 
 # Настройка логгирования
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -57,6 +60,12 @@ async def update_models_job(context: ContextTypes.DEFAULT_TYPE):
     await asyncio.to_thread(update_model_mappings)
     logging.info("🔄 Динамический список моделей обновлен.")
 
+
+async def backup_job(context: ContextTypes.DEFAULT_TYPE):
+    created = await asyncio.to_thread(make_backups)
+    if created:
+        logging.info("💾 Создано резервных копий: %s", len(created))
+
 def main():
     if not BOT_TOKEN:
         logging.error("❌ BOT_TOKEN не найден!")
@@ -64,13 +73,21 @@ def main():
     
     init_nutrition_db()
     init_workouts_db()
+    init_finance_db()
+    load_user_settings()
 
-    app = ApplicationBuilder().token(BOT_TOKEN).build()
+    app = (
+        ApplicationBuilder()
+        .token(BOT_TOKEN)
+        .concurrent_updates(PerChatUpdateProcessor(8))
+        .build()
+    )
 
     jq = app.job_queue
     if jq:
         jq.run_once(update_models_job, when=0)
         jq.run_repeating(update_models_job, interval=1800)
+        jq.run_repeating(backup_job, interval=86400, first=3600)
 
     # --- РЕГИСТРАЦИЯ ХЕНДЛЕРОВ ---
 

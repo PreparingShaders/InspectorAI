@@ -1,15 +1,11 @@
-import os
-import re
-import asyncio
 import html
-from faster_whisper import WhisperModel
+import logging
+import re
+
 from telegram import LinkPreviewOptions
 from telegram.ext import ApplicationHandlerStop
-from handlers.state import authorized_users
-import telegram
 
-# Инициализируем модель Whisper
-model_whisper = WhisperModel("base", device="cpu", compute_type="int8")
+from handlers.state import authorized_users
 
 def to_html(text: str) -> str:
     """
@@ -62,21 +58,6 @@ def get_model_short_name(model_path: str, provider: str) -> str:
     return model_path.split("/")[-1].split(":")[0]
 
 
-async def handle_voice_transcription(message):
-    file_path = f"voice_{message.voice.file_unique_id}.ogg"
-    try:
-        voice_file = await message.voice.get_file()
-        await voice_file.download_to_drive(file_path)
-        segments, _ = await asyncio.to_thread(model_whisper.transcribe, file_path, beam_size=5)
-        text = "".join([s.text for s in segments]).strip()
-        return text if text else None
-    except Exception as e:
-        print(f"❌ Ошибка Whisper: {e}")
-        return None
-    finally:
-        if os.path.exists(file_path): os.remove(file_path)
-
-
 async def link_fixer_logic(update, context):
     message = update.message or update.edited_message
     if not message or not message.from_user: return
@@ -117,6 +98,6 @@ async def link_fixer_logic(update, context):
             link_preview_options=LinkPreviewOptions(is_disabled=False, prefer_large_media=True)
         )
     except Exception as e:
-        print(f"⚠️ Ошибка LinkFixer: {e}")
+        logging.error(f"⚠️ Ошибка LinkFixer: {e}")
     
     raise ApplicationHandlerStop

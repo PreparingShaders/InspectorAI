@@ -18,7 +18,6 @@ from nutrition import (
     update_user_profile,
     get_user_profile,
     get_daily_summary,
-    get_remaining_macros,
     get_adjusted_target,
     get_historical_summary,
     add_food_log,
