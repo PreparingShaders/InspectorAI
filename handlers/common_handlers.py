@@ -156,15 +156,47 @@ async def handle_group(update: Update, context: ContextTypes.DEFAULT_TYPE, voice
         )
 
 
-def _can_process_voice(update: Update) -> bool:
+_bot_admin_cache: dict[int, tuple[bool, float]] = {}
+_ADMIN_CACHE_TTL = 300.0
+_NOT_ADMIN_CACHE_TTL = 60.0
+
+
+async def _is_bot_admin(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> bool:
+    """Проверяет, что бот — администратор/владелец чата (с кешем)."""
+    now = time.time()
+    cached = _bot_admin_cache.get(chat_id)
+    if cached:
+        cached_ok, cached_at = cached
+        ttl = _ADMIN_CACHE_TTL if cached_ok else _NOT_ADMIN_CACHE_TTL
+        if now - cached_at < ttl:
+            return cached_ok
+    try:
+        bot = context.bot
+        bot_id = getattr(bot, "id", None)
+        if bot_id is None:
+            me = await bot.get_me()
+            bot_id = getattr(me, "id", None)
+        member = await bot.get_chat_member(chat_id, bot_id)
+        status = getattr(member, "status", None)
+        status_value = getattr(status, "value", status)
+        is_admin = str(status_value).lower() in ("administrator", "creator", "owner")
+    except Exception as e:
+        logger.warning("Не удалось проверить права бота в чате %s: %s", chat_id, e)
+        is_admin = False
+    _bot_admin_cache[chat_id] = (is_admin, now)
+    return is_admin
+
+
+async def _can_process_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
     chat = update.effective_chat
     user = update.effective_user
     if chat.type == "private":
         return bool(user and user.id in authorized_users)
-    if config.ALLOWED_GROUP_IDS:
-        return chat.id in config.ALLOWED_GROUP_IDS
-    # Пока whitelist групп не задан — сохраняем прежнее поведение по пользователю.
-    return bool(user and user.id in authorized_users)
+    # В группах доступ определяется автоматически: бот должен быть админом.
+    # ALLOWED_GROUP_IDS можно указать вручную как исключение/принудительное разрешение.
+    if chat.id in config.ALLOWED_GROUP_IDS:
+        return True
+    return await _is_bot_admin(context, chat.id)
 
 
 async def _is_duplicate_voice(file_unique_id: str) -> bool:
@@ -189,12 +221,12 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     chat = update.effective_chat
     user = update.effective_user
-    if not _can_process_voice(update):
+    if not await _can_process_voice(update, context):
         if chat.type == "private" and user:
             await message.reply_text(AUTH_QUESTION)
         elif chat.type in ("group", "supergroup"):
             logger.info(
-                "Голосовое из чата %s (id=%s) пропущено: добавьте id в ALLOWED_GROUP_IDS",
+                "Голосовое из чата %s (id=%s) пропущено: бот не администратор чата",
                 getattr(chat, "title", "?"), chat.id,
             )
         return

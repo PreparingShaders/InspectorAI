@@ -8,7 +8,15 @@ from handlers import common_handlers
 from transcription import TranscriptionResult
 
 
-def make_update(chat_type="supergroup", chat_id=-100, user_id=1, voice=None, audio=None):
+@pytest.fixture(autouse=True)
+def clear_admin_cache():
+    common_handlers._bot_admin_cache.clear()
+    yield
+    common_handlers._bot_admin_cache.clear()
+
+
+def make_update(chat_type="supergroup", chat_id=-100, user_id=1, voice=None, audio=None,
+                bot_status="administrator"):
     media = voice if voice is not None else audio
     message = SimpleNamespace(
         message_id=10,
@@ -24,6 +32,8 @@ def make_update(chat_type="supergroup", chat_id=-100, user_id=1, voice=None, aud
     )
     context = SimpleNamespace(
         bot=SimpleNamespace(
+            id=999,
+            get_chat_member=AsyncMock(return_value=SimpleNamespace(status=bot_status)),
             get_file=AsyncMock(return_value=SimpleNamespace(
                 download_as_bytearray=AsyncMock(return_value=bytearray(b"oggdata"))
             ))
@@ -34,7 +44,7 @@ def make_update(chat_type="supergroup", chat_id=-100, user_id=1, voice=None, aud
 
 @pytest.mark.asyncio
 async def test_group_voice_transcribed_and_replied(monkeypatch):
-    monkeypatch.setattr(config, "ALLOWED_GROUP_IDS", {-100})
+    monkeypatch.setattr(config, "ALLOWED_GROUP_IDS", set())
     monkeypatch.setattr(common_handlers, "get_transcription_service",
                         lambda: SimpleNamespace(transcribe=AsyncMock(
                             return_value=TranscriptionResult("hello <world>", "привет <мир>", "en", "gemini-2.5-flash"))))
@@ -74,17 +84,32 @@ async def test_voice_limits_and_whitelist(monkeypatch):
     assert "большой" in update.message.reply_text.await_args.args[0].lower()
     assert not transcribe.called
 
-    # чат не в whitelist — молчим
+    # бот не админ в чате — молчим
+    monkeypatch.setattr(config, "ALLOWED_GROUP_IDS", set())
     voice = SimpleNamespace(file_id="f4", file_unique_id="u4", duration=10, file_size=100)
-    update, context = make_update(chat_id=-999, voice=voice)
+    update, context = make_update(chat_id=-999, voice=voice, bot_status="member")
     await common_handlers.handle_voice(update, context)
     assert not update.message.reply_text.called
     assert not transcribe.called
 
 
 @pytest.mark.asyncio
+async def test_group_voice_allowed_when_bot_is_creator(monkeypatch):
+    monkeypatch.setattr(config, "ALLOWED_GROUP_IDS", set())
+    transcribe = AsyncMock(return_value=TranscriptionResult("ok"))
+    monkeypatch.setattr(common_handlers, "get_transcription_service",
+                        lambda: SimpleNamespace(transcribe=transcribe))
+    monkeypatch.setattr(common_handlers, "handle_group", AsyncMock())
+    voice = SimpleNamespace(file_id="f5", file_unique_id="u5", duration=10, file_size=100)
+    update, context = make_update(chat_id=-888, voice=voice, bot_status="creator")
+    await common_handlers.handle_voice(update, context)
+    assert transcribe.called
+    assert update.message.reply_text.await_count == 1
+
+
+@pytest.mark.asyncio
 async def test_audio_file_supported(monkeypatch):
-    monkeypatch.setattr(config, "ALLOWED_GROUP_IDS", {123})
+    monkeypatch.setattr(config, "ALLOWED_GROUP_IDS", set())
     transcribe = AsyncMock(return_value=TranscriptionResult("audio text"))
     monkeypatch.setattr(common_handlers, "get_transcription_service",
                         lambda: SimpleNamespace(transcribe=transcribe))

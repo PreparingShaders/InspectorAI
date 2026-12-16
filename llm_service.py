@@ -325,6 +325,10 @@ async def _try_stream(update, context, status_msg, prov: str, model: str, system
         context.bot, chat_id=chat_id, thread_id=thread_id,
         message_id=None if use_draft else (getattr(status_msg, "message_id", None) if status_msg else None),
         use_draft=use_draft,
+        # Черновики можно обновлять чаще; правки сообщения — умеренно,
+        # чтобы не ловить flood-лимиты Telegram.
+        throttle_interval=0.25 if use_draft else 0.5,
+        min_chars_delta=8 if use_draft else 16,
     )
     if use_draft or status_msg is None:
         await responder.start()
