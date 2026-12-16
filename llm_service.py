@@ -288,6 +288,16 @@ def _streaming_enabled() -> bool:
     return os.getenv("STREAMING_ENABLED", "0").lower() in ("1", "true", "yes", "on")
 
 
+def _private_draft_enabled() -> bool:
+    """Нативный sendMessageDraft в личке: по умолчанию выключен.
+
+    Telegram-клиенты могут оставлять live-черновик вторым пузырём рядом с
+    финальным сообщением. Надёжнее стримить в личке через editMessageText
+    (одно сообщение), а draft включать только явно.
+    """
+    return os.getenv("STREAMING_PRIVATE_DRAFT", "0").lower() in ("1", "true", "yes", "on")
+
+
 async def _try_complete(prov: str, model: str, system_instruction: str, history: list[dict],
                         query: str, image_data: bytes | None) -> str | None:
     provider = _get_provider(prov)
@@ -314,7 +324,8 @@ async def _try_complete(prov: str, model: str, system_instruction: str, history:
 async def _try_stream(update, context, status_msg, prov: str, model: str, system_instruction: str,
                       history: list[dict], query: str, image_data: bytes | None,
                       header: str, chat_id: int, thread_id: int | None,
-                      use_draft: bool = False, draft_id: int | None = None) -> tuple[str | None, bool]:
+                      use_draft: bool = False, draft_id: int | None = None,
+                      is_private: bool = False) -> tuple[str | None, bool]:
     """Пробует потоковую генерацию.
 
     Возвращает (ответ, успешно_завершено). При ошибке до первого токена или
@@ -342,8 +353,8 @@ async def _try_stream(update, context, status_msg, prov: str, model: str, system
         draft_id=draft_id,
         # Черновики можно обновлять чаще; правки сообщения — умеренно,
         # чтобы не ловить flood-лимиты Telegram.
-        throttle_interval=0.25 if use_draft else 0.5,
-        min_chars_delta=8 if use_draft else 16,
+        throttle_interval=0.25 if (use_draft or is_private) else 0.5,
+        min_chars_delta=8 if (use_draft or is_private) else 16,
     )
     if use_draft or status_msg is None:
         await responder.start()
@@ -425,11 +436,13 @@ async def process_llm(update, context, query, selected_model=None, selected_prov
     # Фактчек возвращает JSON, который нельзя показывать пользователю напрямую:
     # для него отключаем стриминг и после ответа модели валидируем/рендерим HTML.
     streaming = _streaming_enabled() and not suppress_direct_reply and mode != "inspector"
-    # Черновики Telegram (sendMessageDraft) доступны только в личке (PTB 22.8+);
-    # в группах стримим через editMessageText.
+    # По умолчанию стримим через editMessageText одним сообщением и в личке, и в группах.
+    # sendMessageDraft в личке — только при явном STREAMING_PRIVATE_DRAFT=1 (PTB 22.8+):
+    # некоторые клиенты оставляют live-черновик вторым пузырём рядом с финалом.
     use_draft = (
         streaming
         and chat_type == "private"
+        and _private_draft_enabled()
         and hasattr(context.bot, "send_message_draft")
     )
     # Один draft_id на запрос: при fallback новая модель перепишет черновик,
@@ -525,6 +538,7 @@ async def process_llm(update, context, query, selected_model=None, selected_prov
                 update, context, status_msg, prov, m_path, system_instruction,
                 history_before, final_query, image_data, header, chat_id, thread_id,
                 use_draft=use_draft, draft_id=draft_id,
+                is_private=(chat_type == "private"),
             )
             if completed and stream_reply:
                 reply_text = stream_reply

@@ -57,6 +57,7 @@ class StreamingResponder:
         self._last_sent_at = 0.0
         self._lock = asyncio.Lock()
         self._sent_initial = False
+        self._draft_cleared = False
 
     async def start(self) -> None:
         if self.message_id is not None:
@@ -89,6 +90,23 @@ class StreamingResponder:
                     message_thread_id=self.thread_id,
                 )
                 self.message_id = getattr(msg, "message_id", None)
+
+    async def clear_draft(self) -> None:
+        """Явно убирает live-черновик после отправки финального сообщения.
+
+        Telegram-клиенты могут на мгновение оставлять preview-пузырь рядом с
+        настоящим сообщением. Пустой draft с тем же draft_id очищает его.
+        """
+        if not self.use_draft or self._draft_cleared:
+            return
+        self._draft_cleared = True
+        try:
+            await self.bot.send_message_draft(
+                chat_id=self.chat_id, draft_id=self.draft_id,
+                text="", message_thread_id=self.thread_id,
+            )
+        except Exception as e:
+            logger.debug("Не удалось очистить черновик: %s", e)
 
     async def _edit(self, text: str) -> None:
         if self.message_id is None:
@@ -142,13 +160,17 @@ class StreamingResponder:
         ids: list[int] = []
         parts = split_text(final_html)
         if self.use_draft:
-            # Черновик не является сообщением — отправляем финальный текст обычным сообщением.
-            for i, part in enumerate(parts):
-                msg = await self.bot.send_message(
-                    chat_id=self.chat_id, text=part, parse_mode="HTML",
-                    message_thread_id=self.thread_id,
-                )
-                ids.append(getattr(msg, "message_id", None))
+            # Черновик не является сообщением — отправляем финальный текст обычным сообщением,
+            # затем явно очищаем live-черновик, чтобы не висело два пузыря.
+            try:
+                for i, part in enumerate(parts):
+                    msg = await self.bot.send_message(
+                        chat_id=self.chat_id, text=part, parse_mode="HTML",
+                        message_thread_id=self.thread_id,
+                    )
+                    ids.append(getattr(msg, "message_id", None))
+            finally:
+                await self.clear_draft()
             return ids
 
         for i, part in enumerate(parts):

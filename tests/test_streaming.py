@@ -51,3 +51,32 @@ async def test_streaming_responder_ignores_not_modified():
     await responder.add_text("def")
     ids = await responder.finalize("abcdef")
     assert ids == [5]
+
+
+@pytest.mark.asyncio
+async def test_streaming_responder_draft_clears_after_final_message():
+    events = []
+    bot = MagicMock()
+
+    async def send_message(**kwargs):
+        events.append(("final", kwargs["text"]))
+        return MagicMock(message_id=3)
+
+    async def send_message_draft(**kwargs):
+        events.append(("draft", kwargs.get("text")))
+        return True
+
+    bot.send_message = AsyncMock(side_effect=send_message)
+    bot.send_message_draft = AsyncMock(side_effect=send_message_draft)
+    responder = StreamingResponder(
+        bot, chat_id=1, use_draft=True, draft_id=42,
+        throttle_interval=0, min_chars_delta=1,
+    )
+    await responder.start()
+    await responder.add_text("Привет")
+    ids = await responder.finalize("<b>Привет</b>")
+
+    assert ids == [3]
+    assert events[0] == ("draft", "⚡️ Думаю...")
+    assert events[-2] == ("final", "<b>Привет</b>")
+    assert events[-1] == ("draft", "")
