@@ -50,7 +50,11 @@ def _format_selector() -> str:
     )
 
 
-def _download_sync(url: str, dest_dir: str) -> dict[str, Any]:
+def _download_sync(
+    url: str,
+    dest_dir: str,
+    progress_callback=None,
+) -> dict[str, Any]:
     try:
         import yt_dlp
     except ImportError as e:
@@ -74,6 +78,30 @@ def _download_sync(url: str, dest_dir: str) -> dict[str, Any]:
             "restrictfilenames": True,
             "overwrites": True,
         }
+        if progress_callback is not None:
+            def _progress_hook(data: dict[str, Any]) -> None:
+                try:
+                    status = data.get("status")
+                    if status == "downloading":
+                        total = data.get("total_bytes") or data.get("total_bytes_estimate")
+                        downloaded = data.get("downloaded_bytes") or 0
+                        percent = (
+                            min(99, int(downloaded * 100 / total))
+                            if total
+                            else None
+                        )
+                        progress_callback({
+                            "status": "downloading",
+                            "percent": percent,
+                            "downloaded_bytes": downloaded,
+                            "total_bytes": total,
+                        })
+                    elif status == "finished":
+                        progress_callback({"status": "finished", "percent": 100})
+                except Exception:
+                    logger.debug("progress hook error", exc_info=True)
+
+            opts["progress_hooks"] = [_progress_hook]
         cookies = (os.getenv("INSTAGRAM_COOKIES_FILE") or "").strip()
         if cookies:
             cookie_path = Path(cookies).expanduser()
@@ -140,6 +168,17 @@ def _download_sync(url: str, dest_dir: str) -> dict[str, Any]:
         _SEMAPHORE.release()
 
 
-async def download_instagram_reel(url: str, dest_dir: str) -> dict[str, Any]:
-    """Скачивает Reels в dest_dir, не блокируя event loop бота."""
-    return await asyncio.to_thread(_download_sync, url, dest_dir)
+async def download_instagram_reel(
+    url: str,
+    dest_dir: str,
+    progress_callback=None,
+) -> dict[str, Any]:
+    """Скачивает Reels в dest_dir, не блокируя event loop бота.
+
+    progress_callback вызывается из рабочего потока с dict вида
+    {"status": "downloading", "percent": int | None, ...} или
+    {"status": "finished", "percent": 100}.
+    """
+    return await asyncio.to_thread(
+        _download_sync, url, dest_dir, progress_callback
+    )
