@@ -365,17 +365,27 @@ async def _send_instagram_reel_video(
                 "📤 Отправляю видео в Telegram…",
             )
             caption = _instagram_reel_caption(user_name, text, reel_url)
+            video_kwargs = {
+                "chat_id": message.chat_id,
+                "video": media["path"],
+                "caption": caption,
+                "parse_mode": "HTML",
+                "supports_streaming": True,
+                "message_thread_id": thread_id,
+                "write_timeout": 120,
+                "read_timeout": 120,
+            }
+            # Явно передаём размеры и длительность: без них Telegram на
+            # телефоне иногда растягивает вертикальный ролик в квадрат.
+            width, height = media.get("width"), media.get("height")
+            if width and height:
+                video_kwargs["width"] = int(width)
+                video_kwargs["height"] = int(height)
+            duration = media.get("duration")
+            if duration:
+                video_kwargs["duration"] = int(round(float(duration)))
             try:
-                await context.bot.send_video(
-                    chat_id=message.chat_id,
-                    video=media["path"],
-                    caption=caption,
-                    parse_mode="HTML",
-                    supports_streaming=True,
-                    message_thread_id=thread_id,
-                    write_timeout=120,
-                    read_timeout=120,
-                )
+                await context.bot.send_video(**video_kwargs)
             except Exception as e:
                 logging.error("⚠️ Не удалось отправить Instagram Reel: %s", e)
                 return False
