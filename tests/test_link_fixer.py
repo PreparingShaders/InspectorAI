@@ -6,6 +6,135 @@ import pytest
 import utils
 
 
+@pytest.fixture(autouse=True)
+def _no_real_instagram_download(monkeypatch):
+    """В тестах не ходим в Instagram: по умолчанию скачивание недоступно."""
+    async def fail(url, dest_dir):
+        raise RuntimeError("network disabled in tests")
+
+    monkeypatch.setattr(utils, "download_instagram_reel", fail)
+
+
+def test_single_instagram_reel_url_detection():
+    url = "https://www.instagram.com/reel/Dg8X35Gq3VH/?igsh=abc"
+    assert utils._single_instagram_reel_url(url) == (
+        "https://www.instagram.com/reel/Dg8X35Gq3VH/"
+    )
+    assert utils._single_instagram_reel_url("Смотри " + url + " и всё") == (
+        "https://www.instagram.com/reel/Dg8X35Gq3VH/"
+    )
+    assert utils._single_instagram_reel_url(
+        "https://www.instagram.com/p/ABC123/"
+    ) is None
+    assert utils._single_instagram_reel_url(
+        url + " https://x.com/user/status/1"
+    ) is None
+    assert utils._single_instagram_reel_url(
+        "https://x.com/user/status/1"
+    ) is None
+
+
+@pytest.mark.asyncio
+async def test_instagram_reel_sends_native_video(tmp_path, monkeypatch):
+    utils._linkfix_store.clear()
+    video_path = tmp_path / "reel.mp4"
+    video_path.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 128)
+    calls = {}
+
+    async def fake_download(url, dest_dir):
+        calls["url"] = url
+        calls["dest_dir"] = dest_dir
+        return {
+            "path": str(video_path),
+            "width": 720,
+            "height": 1280,
+            "duration": 12,
+            "uploader": None,
+            "title": "Reel",
+            "webpage_url": url,
+        }
+
+    monkeypatch.setattr(utils, "download_instagram_reel", fake_download)
+    message = SimpleNamespace(
+        text=(
+            "Смотри https://www.instagram.com/reel/Dg8X35Gq3VH/"
+            "?igsh=abc и всё"
+        ),
+        caption=None,
+        from_user=SimpleNamespace(id=list(utils.authorized_users)[0], first_name="Алексей"),
+        chat_id=123,
+        message_thread_id=55,
+        delete=AsyncMock(),
+    )
+    context = SimpleNamespace(
+        bot=SimpleNamespace(
+            send_video=AsyncMock(return_value=SimpleNamespace(message_id=88)),
+            send_message=AsyncMock(),
+        )
+    )
+    update = SimpleNamespace(message=message, edited_message=None)
+
+    with pytest.raises(Exception) as exc_info:
+        await utils.link_fixer_logic(update, context)
+    assert exc_info.value.__class__.__name__ == "ApplicationHandlerStop"
+
+    assert calls["url"] == "https://www.instagram.com/reel/Dg8X35Gq3VH/"
+    assert calls["dest_dir"]
+    kwargs = context.bot.send_video.await_args.kwargs
+    assert kwargs["chat_id"] == 123
+    assert kwargs["video"] == str(video_path)
+    assert kwargs["parse_mode"] == "HTML"
+    assert kwargs["supports_streaming"] is True
+    assert kwargs["message_thread_id"] == 55
+    assert "От" in kwargs["caption"] and "Алексей" in kwargs["caption"]
+    assert "Смотри" in kwargs["caption"] and "и всё" in kwargs["caption"]
+    assert (
+        'href="https://www.instagram.com/reel/Dg8X35Gq3VH/"'
+        in kwargs["caption"]
+    )
+    assert "igsh" not in kwargs["caption"]
+    message.delete.assert_awaited_once()
+    context.bot.send_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_instagram_reel_send_failure_falls_back_to_link(tmp_path, monkeypatch):
+    utils._linkfix_store.clear()
+    video_path = tmp_path / "reel.mp4"
+    video_path.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 128)
+
+    async def fake_download(url, dest_dir):
+        return {"path": str(video_path)}
+
+    monkeypatch.setattr(utils, "download_instagram_reel", fake_download)
+    message = SimpleNamespace(
+        text="https://www.instagram.com/reel/Dg8X35Gq3VH/?igsh=abc",
+        caption=None,
+        from_user=SimpleNamespace(id=list(utils.authorized_users)[0], first_name="Алексей"),
+        chat_id=123,
+        message_thread_id=None,
+        delete=AsyncMock(),
+    )
+    sent = SimpleNamespace(message_id=77)
+    context = SimpleNamespace(
+        bot=SimpleNamespace(
+            send_video=AsyncMock(side_effect=RuntimeError("too big")),
+            send_message=AsyncMock(return_value=sent),
+        )
+    )
+    update = SimpleNamespace(message=message, edited_message=None)
+
+    with pytest.raises(Exception) as exc_info:
+        await utils.link_fixer_logic(update, context)
+    assert exc_info.value.__class__.__name__ == "ApplicationHandlerStop"
+
+    context.bot.send_video.assert_awaited_once()
+    kwargs = context.bot.send_message.await_args.kwargs
+    assert "toinstagram.com" in kwargs["text"]
+    assert "igsh" not in kwargs["text"]
+    message.delete.assert_awaited_once()
+
+
 def test_instagram_reel_cleans_query_and_uses_working_proxy():
     url = (
         "https://www.instagram.com/reel/Df2Ztt0oRgU/"
