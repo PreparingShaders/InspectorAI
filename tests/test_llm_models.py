@@ -107,3 +107,6 @@ async def test_show_model_selection_uses_dynamic_openrouter_models(monkeypatch):
     callbacks = [btn.callback_data for btn in buttons]
     assert any("chat-model" in label for label in labels)
     assert "sel:o:100" in callbacks
+    # Google Gemini должен идти первым, OpenRouter — после него.
+    assert callbacks.index("sel:g:0") < callbacks.index("sel:o:100")
+    assert callbacks.index("sel:g:2") < callbacks.index("sel:o:100")

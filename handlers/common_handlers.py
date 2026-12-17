@@ -61,8 +61,9 @@ async def show_model_selection(update: Update, context: ContextTypes.DEFAULT_TYP
         return [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
 
     keyboard.append([InlineKeyboardButton("💬 Модели для общения:", callback_data="dummy")])
-    keyboard.extend(create_buttons(llm_service.current_free_or_models, "o", 100, user_selected_model))
+    # Сначала провайдер по умолчанию — Google Gemini, затем бесплатные OpenRouter.
     keyboard.extend(create_buttons(GEMINI_MODELS, "g", 0, user_selected_model))
+    keyboard.extend(create_buttons(llm_service.current_free_or_models, "o", 100, user_selected_model))
     
     keyboard.append([InlineKeyboardButton("──────────────", callback_data="dummy")])
     
