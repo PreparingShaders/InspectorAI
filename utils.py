@@ -3,6 +3,7 @@ import logging
 import os
 import re
 import secrets
+import tempfile
 import time
 from collections import OrderedDict
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -11,6 +12,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOpti
 from telegram.ext import ApplicationHandlerStop
 
 from handlers.state import authorized_users
+from instagram_media import download_instagram_reel
 
 def to_html(text: str) -> str:
     """
@@ -210,6 +212,74 @@ def rewrite_links(text: str) -> tuple[list[str], int] | None:
     return variants_text, max_variants
 
 
+_INSTAGRAM_REEL_PATH_RE = re.compile(
+    r"^/(?:[A-Za-z0-9_.]+/)?(?:reel|reels|tv)/[A-Za-z0-9_-]+/?$"
+)
+
+
+def _single_instagram_reel_url(text: str) -> str | None:
+    """Возвращает очищенную ссылку, если в тексте ровно одна ссылка на Instagram Reels."""
+    matches = list(URL_RE.finditer(text))
+    if len(matches) != 1:
+        return None
+    trimmed = matches[0].group(0).rstrip(".,;:!?)")
+    built = build_url_variants(trimmed)
+    if not built:
+        return None
+    platform, urls = built
+    if platform != "instagram" or not urls:
+        return None
+    path = urlsplit(trimmed).path or "/"
+    if not _INSTAGRAM_REEL_PATH_RE.match(path):
+        return None
+    return urlunsplit(("https", "www.instagram.com", path, "", ""))
+
+
+def _instagram_reel_caption(user_name: str, text: str, reel_url: str) -> str:
+    extra = re.sub(r"\s+", " ", URL_RE.sub("", text)).strip()
+    lines = [f"✅ <b>От {user_name}:</b>"]
+    if extra:
+        lines.append(html.escape(extra[:700]))
+    lines.append(
+        f'<a href="{html.escape(reel_url, quote=True)}">🎬 Instagram Reels</a>'
+    )
+    return "\n".join(lines)
+
+
+async def _send_instagram_reel_video(
+    context, message, reel_url: str, text: str, user_name: str
+) -> bool:
+    """Скачивает Reels и отправляет его в чат как обычное воспроизводимое видео."""
+    with tempfile.TemporaryDirectory(prefix="ig_reel_") as tmp:
+        try:
+            media = await download_instagram_reel(reel_url, tmp)
+        except Exception as e:
+            logging.warning("⚠️ Не удалось скачать Instagram Reel %s: %s", reel_url, e)
+            return False
+
+        caption = _instagram_reel_caption(user_name, text, reel_url)
+        try:
+            await context.bot.send_video(
+                chat_id=message.chat_id,
+                video=media["path"],
+                caption=caption,
+                parse_mode="HTML",
+                supports_streaming=True,
+                message_thread_id=getattr(message, "message_thread_id", None),
+                write_timeout=120,
+                read_timeout=120,
+            )
+        except Exception as e:
+            logging.error("⚠️ Не удалось отправить Instagram Reel: %s", e)
+            return False
+
+        try:
+            await message.delete()
+        except Exception as e:
+            logging.debug("Не удалось удалить исходное сообщение с Reel: %s", e)
+        return True
+
+
 def _linkfix_keyboard(token: str, show_button: bool) -> InlineKeyboardMarkup | None:
     if not show_button:
         return None
@@ -233,6 +303,12 @@ async def link_fixer_logic(update, context):
     variants_text, count = rewritten
 
     user_name = html.escape(message.from_user.first_name or "")
+    reel_url = _single_instagram_reel_url(text)
+    if reel_url and await _send_instagram_reel_video(
+        context, message, reel_url, text, user_name
+    ):
+        raise ApplicationHandlerStop
+
     final_messages = [
         f"✅ <b>От {user_name}:</b>\n{html.escape(v)}" for v in variants_text
     ]

@@ -16,6 +16,8 @@ __pycache__/
 finance_db.json
 backups/
 certs/
+cookies/
+*cookies*.txt
 
 
 
