@@ -312,13 +312,15 @@ def _search_ddgs_sync(refined_query: str, clean_q: str, period: str) -> list[dic
     """DDGS с перебором рабочих бэкендов.
 
     DuckDuckGo-бэкенд периодически падает с SSL-ошибкой (VPN/прокси/сеть),
-    поэтому пробуем несколько движков по очереди, а последним — общий auto.
+    поэтому используем Yahoo/Yandex и не подмешиваем duckduckgo.
     """
+    # Внимание: в установленной версии ddgs нет backend 'bing' (это Bing-новости
+    # через RSS), а 'auto' включает duckduckgo с его SSL-сбоем. Используем только
+    # реально доступные и стабильные движки.
     attempts = [
-        ("bing,yahoo,yandex", refined_query, 8),
-        ("bing", refined_query, 8),
-        ("yahoo", clean_q[:100], 5),
-        ("auto", refined_query, 8),
+        ("yahoo,yandex", refined_query, 8),
+        ("yahoo,yandex", clean_q[:100], 5),
+        ("yandex", clean_q[:100], 5),
     ]
     last_error: Exception | None = None
     for backend, query, max_results in attempts:

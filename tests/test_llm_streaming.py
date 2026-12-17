@@ -176,3 +176,77 @@ async def test_process_llm_private_default_edits_single_message(monkeypatch):
     final = edits[-1].kwargs
     assert final["parse_mode"] == "HTML"
     assert "Привет, мир!" in final["text"]
+
+
+@pytest.mark.asyncio
+async def test_process_llm_survives_telegram_status_timeout(monkeypatch):
+    from telegram.error import TimedOut
+
+    monkeypatch.setenv("STREAMING_ENABLED", "0")
+    monkeypatch.setattr(llm_service.asyncio, "sleep", AsyncMock())
+    llm_service.model_health._blocked_until.clear()
+    llm_service.chat_histories._data.clear()
+    monkeypatch.setattr(llm_service, "current_free_or_models", [])
+    provider = FlakyStreamProvider("__never__")
+
+    async def complete(*args, **kwargs):
+        return "Ответ после таймаута Telegram"
+
+    provider.complete = complete
+    monkeypatch.setattr(llm_service, "_get_provider", lambda prov: provider)
+
+    context = MagicMock()
+    # Первые две попытки отправить статус падают, третья (финальный ответ) проходит.
+    context.bot.send_message = AsyncMock(side_effect=[
+        TimedOut("Timed out"), TimedOut("Timed out"), MagicMock(message_id=55),
+    ])
+    context.bot.edit_message_text = AsyncMock()
+    update = MagicMock()
+    update.effective_chat.id = 2001
+    update.effective_chat.type = "private"
+
+    reply = await llm_service.process_llm(update, context, "Привет", mode="chat")
+
+    assert "Ответ после таймаута Telegram" in reply
+    assert context.bot.send_message.await_count == 3
+    final = context.bot.send_message.await_args.kwargs
+    assert final.get("parse_mode") == "HTML"
+    assert "Ответ после таймаута Telegram" in final["text"]
+
+
+@pytest.mark.asyncio
+async def test_streaming_telegram_failure_does_not_retry_model(monkeypatch):
+    from telegram.error import TimedOut
+
+    monkeypatch.setenv("STREAMING_ENABLED", "1")
+    monkeypatch.delenv("STREAMING_PRIVATE_DRAFT", raising=False)
+    monkeypatch.setattr(llm_service.asyncio, "sleep", AsyncMock())
+    llm_service.model_health._blocked_until.clear()
+    llm_service.chat_histories._data.clear()
+    monkeypatch.setattr(llm_service, "current_free_or_models", [])
+
+    class OneModelProvider(FakeStreamProvider):
+        def __init__(self):
+            self.calls = 0
+
+        async def stream(self, *args, **kwargs):
+            self.calls += 1
+            for chunk in ("Привет, ", "мир!"):
+                yield chunk
+
+    provider = OneModelProvider()
+    monkeypatch.setattr(llm_service, "_get_provider", lambda prov: provider)
+
+    context = MagicMock()
+    context.bot.send_message = AsyncMock(side_effect=TimedOut("Timed out"))
+    context.bot.edit_message_text = AsyncMock(side_effect=TimedOut("Timed out"))
+    context.bot.send_message_draft = AsyncMock()
+    update = MagicMock()
+    update.effective_chat.id = 2002
+    update.effective_chat.type = "group"
+
+    reply = await llm_service.process_llm(update, context, "Привет", mode="chat")
+
+    assert reply == "Привет, мир!"
+    # Модель вызвана один раз: сбой Telegram не должен запускать fallback и жечь токены.
+    assert provider.calls == 1

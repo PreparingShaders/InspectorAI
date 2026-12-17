@@ -17,7 +17,7 @@ from google.genai import types
 from openai import AsyncOpenAI
 from telegram import LinkPreviewOptions
 from telegram.constants import MessageLimit
-from telegram.error import BadRequest
+from telegram.error import BadRequest, NetworkError, TimedOut
 
 import config
 from config import (
@@ -284,6 +284,34 @@ def _build_model_list(selected_model: str | None, mode: str) -> list[tuple[str, 
     return models_to_try
 
 
+async def _safe_status_send(context, **kwargs):
+    """Отправляет статусное сообщение; при сетевом сбое Telegram не роняет обработчик."""
+    for attempt in range(2):
+        try:
+            return await context.bot.send_message(**kwargs)
+        except (TimedOut, NetworkError) as e:
+            if attempt == 0:
+                await asyncio.sleep(0.75)
+                continue
+            logger.warning("Не удалось отправить статусное сообщение в Telegram: %s", e)
+            return None
+        except BadRequest as e:
+            logger.warning("Telegram отклонил статусное сообщение: %s", e)
+            return None
+    return None
+
+
+async def _safe_edit_status(context, chat_id: int, status_msg, text: str) -> None:
+    if not status_msg:
+        return
+    try:
+        await context.bot.edit_message_text(
+            chat_id=chat_id, message_id=status_msg.message_id, text=text,
+        )
+    except Exception as e:
+        logger.debug("Не удалось обновить статусное сообщение: %s", e)
+
+
 def _streaming_enabled() -> bool:
     return os.getenv("STREAMING_ENABLED", "0").lower() in ("1", "true", "yes", "on")
 
@@ -357,14 +385,25 @@ async def _try_stream(update, context, status_msg, prov: str, model: str, system
         min_chars_delta=8 if (use_draft or is_private) else 16,
     )
     if use_draft or status_msg is None:
-        await responder.start()
+        try:
+            await responder.start()
+        except Exception as e:
+            logger.warning("Не удалось создать сообщение для стрима: %s", e)
     accumulator = [first]
-    await responder.add_text(first)
+    try:
+        await responder.add_text(first)
+    except Exception as e:
+        logger.warning("Не удалось обновить сообщение стрима: %s", e)
     try:
         async for chunk in gen:
             if chunk:
                 accumulator.append(chunk)
-                await responder.add_text(chunk)
+                try:
+                    await responder.add_text(chunk)
+                except Exception as e:
+                    # Сбой Telegram (таймаут/сеть) не должен прерывать генерацию
+                    # и заставлять тратить токены на повторный запрос к LLM.
+                    logger.warning("Не удалось обновить сообщение стрима: %s", e)
     except Exception as e:
         model_health.mark_failure(model, e)
         partial = "".join(accumulator)
@@ -378,7 +417,10 @@ async def _try_stream(update, context, status_msg, prov: str, model: str, system
     elapsed = time.perf_counter() - started
     model_health.mark_success(model)
     logger.info("LLM(stream) %s/%s ответил за %.2fs", prov, model, elapsed)
-    await responder.finalize(f"{header}\n\n{to_html(reply_text)}")
+    try:
+        await responder.finalize(f"{header}\n\n{to_html(reply_text)}")
+    except Exception as e:
+        logger.error("Не удалось отправить финальный ответ в Telegram: %s", e)
     return reply_text, True
 
 
@@ -459,8 +501,8 @@ async def process_llm(update, context, query, selected_model=None, selected_prov
             status_text = "🔍 Проверяю факты..."
         elif mode == "nutrition":
             status_text = "🥗 Считаю КБЖУ..."
-        status_msg = await context.bot.send_message(
-            chat_id=chat_id, text=status_text, message_thread_id=thread_id
+        status_msg = await _safe_status_send(
+            context, chat_id=chat_id, text=status_text, message_thread_id=thread_id,
         )
 
     final_query = query
@@ -468,10 +510,7 @@ async def process_llm(update, context, query, selected_model=None, selected_prov
     factcheck_claim_at = None
     factcheck_claim_explicit = False
     if mode == "inspector":
-        if status_msg:
-            await context.bot.edit_message_text(
-                chat_id=chat_id, message_id=status_msg.message_id, text="🌐 Ищу информацию в сети..."
-            )
+        await _safe_edit_status(context, chat_id, status_msg, "🌐 Ищу информацию в сети...")
         search_term = _extract_search_term(query)
         evidence_bundle = await get_web_evidence(search_term) if search_term else None
         if evidence_bundle:
@@ -482,17 +521,13 @@ async def process_llm(update, context, query, selected_model=None, selected_prov
                 # Заглушки/старые вызовы могут вернуть просто строку контекста.
                 web_data = str(evidence_bundle)
                 factcheck_sources = []
-            if status_msg:
-                await context.bot.edit_message_text(
-                    chat_id=chat_id, message_id=status_msg.message_id, text="🧠 Анализирую данные..."
-                )
+            await _safe_edit_status(context, chat_id, status_msg, "🧠 Анализирую данные...")
             evidence_block = web_data
         else:
-            if status_msg:
-                await context.bot.edit_message_text(
-                    chat_id=chat_id, message_id=status_msg.message_id,
-                    text="⚠️ Свежих источников не нашлось, формирую вывод...",
-                )
+            await _safe_edit_status(
+                context, chat_id, status_msg,
+                "⚠️ Свежих источников не нашлось, формирую вывод...",
+            )
             logger.info("Фактчек: поиск не дал результатов по запросу %r", search_term)
             evidence_block = (
                 "ПОИСК НЕ ДАЛ РЕЗУЛЬТАТОВ. Доказательств нет.\n"
@@ -522,15 +557,11 @@ async def process_llm(update, context, query, selected_model=None, selected_prov
     for prov, m_path in models_to_try:
         if not model_health.is_available(m_path):
             continue
-        try:
-            if status_msg:
-                name_short = get_model_short_name(m_path, prov)
-                await context.bot.edit_message_text(
-                    chat_id=chat_id, message_id=status_msg.message_id,
-                    text=f"🔄 Пробую {prov}: {name_short}...",
-                )
-        except BadRequest:
-            pass
+        if status_msg:
+            name_short = get_model_short_name(m_path, prov)
+            await _safe_edit_status(
+                context, chat_id, status_msg, f"🔄 Пробую {prov}: {name_short}...",
+            )
 
         if streaming:
             used_model_name = get_model_short_name(m_path, prov)
@@ -570,14 +601,17 @@ async def process_llm(update, context, query, selected_model=None, selected_prov
 
     if not reply_text:
         fail_text = "😔 Не удалось получить ответ от моделей. Попробуйте позже."
-        if status_msg:
-            await context.bot.edit_message_text(
-                chat_id=chat_id, message_id=status_msg.message_id, text=fail_text,
-            )
-        else:
-            await context.bot.send_message(
-                chat_id=chat_id, text=fail_text, message_thread_id=thread_id,
-            )
+        try:
+            if status_msg:
+                await context.bot.edit_message_text(
+                    chat_id=chat_id, message_id=status_msg.message_id, text=fail_text,
+                )
+            else:
+                await context.bot.send_message(
+                    chat_id=chat_id, text=fail_text, message_thread_id=thread_id,
+                )
+        except Exception as e:
+            logger.error("Не удалось сообщить об ошибке в Telegram: %s", e)
         return ""
 
     used_model_name = get_model_short_name(used_model_path, used_prov)
@@ -614,18 +648,21 @@ async def process_llm(update, context, query, selected_model=None, selected_prov
                     reply_markup=reply_markup, message_thread_id=thread_id,
                     link_preview_options=LinkPreviewOptions(is_disabled=True),
                 )
-        except BadRequest as e:
+        except (BadRequest, NetworkError, TimedOut) as e:
             logger.error("Не удалось отправить HTML фактчека: %s", e)
             fallback_text = html.unescape(re.sub(r"<[^>]+>", "", main_html))[:4000]
-            if status_msg:
-                await context.bot.edit_message_text(
-                    chat_id=chat_id, message_id=status_msg.message_id,
-                    text=fallback_text,
-                )
-            else:
-                await context.bot.send_message(
-                    chat_id=chat_id, text=fallback_text, message_thread_id=thread_id,
-                )
+            try:
+                if status_msg:
+                    await context.bot.edit_message_text(
+                        chat_id=chat_id, message_id=status_msg.message_id,
+                        text=fallback_text,
+                    )
+                else:
+                    await context.bot.send_message(
+                        chat_id=chat_id, text=fallback_text, message_thread_id=thread_id,
+                    )
+            except Exception as e2:
+                logger.error("Не удалось отправить фактчек в Telegram: %s", e2)
         return reply_text
 
     if streaming and used_model_path:
@@ -669,19 +706,31 @@ async def process_llm(update, context, query, selected_model=None, selected_prov
     if len(final_message_parts) > 1:
         first_part_content += "\n\n<i>(Продолжение следует...)</i>"
 
+    first_part_html = f"{header}\n\n{first_part_content}"
+    plain_text_fallback = f"{header}\n\n{reply_text[:MAX_PART_LENGTH - len(header) - 100]}..."
     try:
-        await context.bot.edit_message_text(
-            chat_id=chat_id, message_id=status_msg.message_id,
-            text=f"{header}\n\n{first_part_content}", parse_mode="HTML",
-        )
-    except BadRequest as e:
-        logger.error("Не удалось отредактировать сообщение с первой частью (HTML): %s", e)
-        plain_text_fallback = f"{header}\n\n{reply_text[:MAX_PART_LENGTH - len(header) - 100]}..."
-        try:
+        if status_msg:
             await context.bot.edit_message_text(
-                chat_id=chat_id, message_id=status_msg.message_id, text=plain_text_fallback
+                chat_id=chat_id, message_id=status_msg.message_id,
+                text=first_part_html, parse_mode="HTML",
             )
-        except BadRequest as e2:
+        else:
+            await context.bot.send_message(
+                chat_id=chat_id, text=first_part_html,
+                parse_mode="HTML", message_thread_id=thread_id,
+            )
+    except (BadRequest, NetworkError, TimedOut) as e:
+        logger.error("Не удалось отправить первую часть ответа (HTML): %s", e)
+        try:
+            if status_msg:
+                await context.bot.edit_message_text(
+                    chat_id=chat_id, message_id=status_msg.message_id, text=plain_text_fallback
+                )
+            else:
+                await context.bot.send_message(
+                    chat_id=chat_id, text=plain_text_fallback, message_thread_id=thread_id,
+                )
+        except Exception as e2:
             logger.error("Fallback plain text тоже не сработал: %s", e2)
 
     for i in range(1, len(final_message_parts)):
@@ -692,13 +741,16 @@ async def process_llm(update, context, query, selected_model=None, selected_prov
             await context.bot.send_message(
                 chat_id=chat_id, text=part_content, parse_mode="HTML", message_thread_id=thread_id
             )
-        except BadRequest as e:
+        except (BadRequest, NetworkError, TimedOut) as e:
             logger.error("Не удалось отправить последующую часть сообщения (HTML): %s", e)
             start_idx = i * (MAX_PART_LENGTH - 50)
             end_idx = (i + 1) * (MAX_PART_LENGTH - 50)
             plain_text_fallback = f"<i>(Часть {i+1} ответа)</i>\n\n{reply_text[start_idx:end_idx]}..."
-            await context.bot.send_message(
-                chat_id=chat_id, text=plain_text_fallback, message_thread_id=thread_id
-            )
+            try:
+                await context.bot.send_message(
+                    chat_id=chat_id, text=plain_text_fallback, message_thread_id=thread_id
+                )
+            except Exception as e2:
+                logger.error("Не удалось отправить последующую часть (plain): %s", e2)
 
     return reply_text or ""
