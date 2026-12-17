@@ -12,9 +12,8 @@ from config import (
     AUTH_QUESTION, CHECK_WORDS, NUTRITION_TRIGGERS,
     GEMINI_MODELS, NUTRITION_MODELS, TRIGGERS
 )
-from llm_service import (
-    process_llm, update_model_mappings, current_free_or_models
-)
+import llm_service
+from llm_service import process_llm, update_model_mappings
 from transcription import get_transcription_service
 from factcheck import handle_factcheck_callback
 from settings_store import save_setting
@@ -62,7 +61,7 @@ async def show_model_selection(update: Update, context: ContextTypes.DEFAULT_TYP
         return [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
 
     keyboard.append([InlineKeyboardButton("💬 Модели для общения:", callback_data="dummy")])
-    keyboard.extend(create_buttons(current_free_or_models, "o", 100, user_selected_model))
+    keyboard.extend(create_buttons(llm_service.current_free_or_models, "o", 100, user_selected_model))
     keyboard.extend(create_buttons(GEMINI_MODELS, "g", 0, user_selected_model))
     
     keyboard.append([InlineKeyboardButton("──────────────", callback_data="dummy")])
@@ -363,7 +362,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             model_dict = user_selected_model
             name_prefix = "💬"
         elif prov_code == 'o':
-            model_path = current_free_or_models[idx - 100]
+            model_path = llm_service.current_free_or_models[idx - 100]
             provider = "openrouter"
             model_dict = user_selected_model
             name_prefix = "💬"

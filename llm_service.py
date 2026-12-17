@@ -242,7 +242,8 @@ def update_model_mappings():
     global current_free_or_models, OPENROUTER_MODEL_BY_ID, NUTRITION_MODEL_BY_ID, GEMINI_MODEL_BY_ID
     new_models = fetch_dynamic_models()
     if new_models is not None:
-        current_free_or_models = new_models
+        # Меняем список на месте: другие модули могли импортировать его по имени.
+        current_free_or_models[:] = new_models
         OPENROUTER_MODEL_BY_ID.clear()
         for i, m in enumerate(current_free_or_models):
             OPENROUTER_MODEL_BY_ID[str(i + 100)] = m

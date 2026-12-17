@@ -1,3 +1,5 @@
+import pytest
+
 import llm_service
 
 
@@ -69,3 +71,39 @@ def test_build_model_list_puts_gemini_first(monkeypatch):
     first_openrouter = providers.index("openrouter")
     assert all(p == "gemini" for p in providers[:first_openrouter])
     assert models[first_openrouter] == ("openrouter", "fast/chat:free")
+
+
+def test_update_mappings_mutates_shared_list_reference(monkeypatch):
+    monkeypatch.setattr(llm_service, "current_free_or_models", ["old/model:free"])
+    shared_ref = llm_service.current_free_or_models
+    monkeypatch.setattr(
+        llm_service, "fetch_dynamic_models", lambda: ["new/model:free"]
+    )
+    llm_service.update_model_mappings()
+    assert shared_ref == ["new/model:free"]
+
+
+@pytest.mark.asyncio
+async def test_show_model_selection_uses_dynamic_openrouter_models(monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock
+    from handlers import common_handlers
+    from handlers.state import authorized_users
+
+    monkeypatch.setattr(llm_service, "current_free_or_models", ["free/chat-model:free"])
+    monkeypatch.setattr(common_handlers, "update_model_mappings", lambda: None)
+
+    user_id = next(iter(authorized_users))
+    update = MagicMock()
+    update.effective_user.id = user_id
+    update.callback_query = None
+    update.effective_message.reply_text = AsyncMock()
+    context = MagicMock()
+
+    await common_handlers.show_model_selection(update, context)
+
+    markup = update.effective_message.reply_text.await_args.kwargs["reply_markup"]
+    buttons = [btn for row in markup.inline_keyboard for btn in row]
+    labels = [btn.text for btn in buttons]
+    callbacks = [btn.callback_data for btn in buttons]
+    assert any("chat-model" in label for label in labels)
+    assert "sel:o:100" in callbacks
