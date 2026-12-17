@@ -210,10 +210,9 @@ def claim_datetime_for_message(message, text: str) -> datetime | None:
     return dt
 
 
-def parse_factcheck_json(text: str) -> dict | None:
-    """Достаёт JSON-объект из ответа модели (в т.ч. из ```json ... ```)."""
+def _extract_json_dicts(text: str) -> list[dict]:
     if not text:
-        return None
+        return []
     candidates: list[str] = []
     for m in re.finditer(r"```(?:json)?\s*(.*?)```", text, flags=re.IGNORECASE | re.DOTALL):
         candidates.append(m.group(1).strip())
@@ -222,6 +221,7 @@ def parse_factcheck_json(text: str) -> dict | None:
     if start != -1 and end > start:
         candidates.append(text[start:end + 1].strip())
 
+    dicts: list[dict] = []
     for candidate in candidates:
         if not candidate:
             continue
@@ -229,9 +229,72 @@ def parse_factcheck_json(text: str) -> dict | None:
             data = json.loads(candidate)
         except (ValueError, TypeError):
             continue
-        if isinstance(data, dict) and any(k in data for k in ("verdict", "summary", "evidence")):
+        if isinstance(data, dict):
+            dicts.append(data)
+    return dicts
+
+
+def parse_factcheck_json(text: str) -> dict | None:
+    """Достаёт JSON-объект из ответа модели (в т.ч. из ```json ... ```)."""
+    for data in _extract_json_dicts(text):
+        if any(k in data for k in ("verdict", "summary", "evidence")):
             return data
     return None
+
+
+_PLAN_MAX_CLAIMS = 3
+_PLAN_MAX_QUERIES = 4
+
+
+def parse_factcheck_plan(text: str) -> dict | None:
+    """Разбирает ответ модели-планировщика: проверяемые утверждения и запросы."""
+    for data in _extract_json_dicts(text):
+        if "claims" not in data and "queries" not in data:
+            continue
+        raw_claims = data.get("claims") or []
+        if isinstance(raw_claims, str):
+            raw_claims = [raw_claims]
+        claims: list[str] = []
+        if isinstance(raw_claims, list):
+            for item in raw_claims:
+                if isinstance(item, dict):
+                    item = item.get("claim") or item.get("text") or ""
+                clean = re.sub(r"\s+", " ", str(item or "")).strip()
+                if clean and clean not in claims:
+                    claims.append(clean[:300])
+                if len(claims) >= _PLAN_MAX_CLAIMS:
+                    break
+
+        raw_queries = data.get("queries") or []
+        if isinstance(raw_queries, str):
+            raw_queries = [raw_queries]
+        queries: list[str] = []
+        seen: set[str] = set()
+        if isinstance(raw_queries, list):
+            for item in raw_queries:
+                if isinstance(item, dict):
+                    item = item.get("query") or item.get("text") or ""
+                clean = re.sub(r"\s+", " ", str(item or "")).strip()
+                key = clean.lower()
+                if clean and key not in seen:
+                    seen.add(key)
+                    queries.append(clean[:200])
+                if len(queries) >= _PLAN_MAX_QUERIES:
+                    break
+
+        if claims or queries:
+            return {"claims": claims, "queries": queries}
+    return None
+
+
+def fallback_factcheck_plan(text: str) -> dict:
+    """Запасной план без LLM: само утверждение + фактчек/опровержение."""
+    claim = re.sub(r"\s+", " ", (text or "").strip())[:300]
+    if not claim:
+        return {"claims": [], "queries": []}
+    short = claim[:120]
+    queries = [claim[:200], f"{short} фактчек", f"{short} опровержение"]
+    return {"claims": [claim], "queries": list(dict.fromkeys(queries))}
 
 
 def _normalize_verdict(value) -> str | None:
@@ -245,6 +308,44 @@ def _normalize_verdict(value) -> str | None:
         if alias in key:
             return canonical
     return None
+
+
+_ASSESSMENT_ALIASES = {
+    "supported": "supported",
+    "подтверждено": "supported",
+    "подтверждается": "supported",
+    "верно": "supported",
+    "true": "supported",
+    "refuted": "refuted",
+    "опровергнуто": "refuted",
+    "опровергается": "refuted",
+    "ложь": "refuted",
+    "фейк": "refuted",
+    "false": "refuted",
+    "partial": "partial",
+    "частично": "partial",
+    "частично подтверждено": "partial",
+    "частично верно": "partial",
+    "unclear": "unclear",
+    "unknown": "unclear",
+    "unverified": "unclear",
+    "неясно": "unclear",
+    "непонятно": "unclear",
+    "недостаточно данных": "unclear",
+}
+
+
+def _normalize_assessment(value) -> str:
+    key = str(value or "").strip().lower().replace("ё", "е")
+    key = re.sub(r"[*_`]", "", key).strip(" .:—-")
+    if not key:
+        return ""
+    if key in _ASSESSMENT_ALIASES:
+        return _ASSESSMENT_ALIASES[key]
+    for alias, canonical in _ASSESSMENT_ALIASES.items():
+        if alias in key:
+            return canonical
+    return "unclear"
 
 
 def _parse_confidence(value) -> int:
@@ -311,6 +412,9 @@ class ValidatedFactCheck:
     downgraded: bool = False
     reasons: list[str] = field(default_factory=list)
     sources_count: int = 0
+    analysis: str = ""
+    claims: list[dict] = field(default_factory=list)
+    missing_info: list[str] = field(default_factory=list)
 
 
 def _insufficient_result(
@@ -373,6 +477,39 @@ def validate_factcheck(
     summary = str(data.get("summary") or "").strip()
     if not summary:
         summary = "Краткий вывод модели отсутствует."
+    analysis = str(data.get("analysis") or "").strip()[:4000]
+
+    claims: list[dict] = []
+    raw_claims = data.get("claims") or []
+    if isinstance(raw_claims, dict):
+        raw_claims = [raw_claims]
+    if isinstance(raw_claims, list):
+        for item in raw_claims[:6]:
+            if isinstance(item, dict):
+                claim_text = str(item.get("claim") or item.get("text") or "").strip()
+                assessment = _normalize_assessment(item.get("assessment"))
+                comment = str(item.get("comment") or item.get("explanation") or "").strip()
+            elif isinstance(item, str):
+                claim_text, assessment, comment = item.strip(), "", ""
+            else:
+                continue
+            if not claim_text and not comment:
+                continue
+            claims.append({
+                "claim": claim_text[:400],
+                "assessment": assessment,
+                "comment": comment[:600],
+            })
+
+    missing_info: list[str] = []
+    raw_missing = data.get("missing_info") or []
+    if isinstance(raw_missing, str):
+        raw_missing = [raw_missing]
+    if isinstance(raw_missing, list):
+        for item in raw_missing[:6]:
+            text = re.sub(r"\s+", " ", str(item or "")).strip()
+            if text:
+                missing_info.append(text[:300])
 
     # Индекс источников: по [S#], по точному URL и по source_url.
     by_id: dict[str, dict] = {}
@@ -483,6 +620,9 @@ def validate_factcheck(
         downgraded=bool(reasons),
         reasons=reasons,
         sources_count=len(sources),
+        analysis=analysis,
+        claims=claims,
+        missing_info=missing_info,
     )
 
 
@@ -532,18 +672,81 @@ def _confidence_line(result: ValidatedFactCheck) -> str:
     return f"📊 <b>Уверенность:</b> <code>{result.confidence}%</code>"
 
 
-def render_main_html(result: ValidatedFactCheck, model_header: str) -> str:
+_ASSESSMENT_ICON = {
+    "supported": "✅",
+    "refuted": "❌",
+    "partial": "⚠️",
+    "unclear": "❓",
+}
+
+
+def _render_claim_lines(claims, *, max_claims: int, claim_len: int, comment_len: int) -> list[str]:
+    items = [c for c in (claims or []) if isinstance(c, dict)]
+    lines: list[str] = []
+    for item in items[:max_claims]:
+        icon = _ASSESSMENT_ICON.get(item.get("assessment") or "", "•")
+        claim = html.escape(str(item.get("claim") or "").strip()[:claim_len])
+        comment = html.escape(str(item.get("comment") or "").strip()[:comment_len])
+        if claim and comment:
+            lines.append(f"{icon} <b>{claim}</b> — {comment}")
+        elif claim:
+            lines.append(f"{icon} <b>{claim}</b>")
+        elif comment:
+            lines.append(f"{icon} {comment}")
+    if len(items) > max_claims:
+        lines.append("<i>…и ещё пункты</i>")
+    return lines
+
+
+def _factcheck_header_parts(
+    result: ValidatedFactCheck, model_header: str, *, compact: bool = False,
+) -> list[str]:
     label = VERDICT_LABELS.get(result.verdict, VERDICT_LABELS["insufficient"])
     emoji = VERDICT_EMOJI.get(result.verdict, "❓")
+    if compact:
+        max_analysis, max_summary = 800, 350
+        max_claims, claim_len, comment_len, max_missing = 2, 100, 120, 2
+    else:
+        max_analysis, max_summary = 1300, 500
+        max_claims, claim_len, comment_len, max_missing = 4, 110, 150, 3
+
     parts = [
         model_header,
         "",
         f"{emoji} <b>Вердикт:</b> {html.escape(label)}",
         _confidence_line(result),
-        "",
-        "<b>Разбор:</b>",
-        to_html(result.summary[:2600]),
     ]
+    summary = (result.summary or "").strip()
+    analysis = (result.analysis or "").strip()
+    if analysis and summary and analysis != summary:
+        parts += [
+            "", "<b>Вывод:</b>", to_html(summary[:max_summary]),
+            "", "<b>Разбор:</b>", to_html(analysis[:max_analysis]),
+        ]
+    else:
+        body = analysis or summary
+        parts += ["", "<b>Разбор:</b>", to_html(body[:max_analysis])]
+
+    claim_lines = _render_claim_lines(
+        result.claims, max_claims=max_claims, claim_len=claim_len, comment_len=comment_len,
+    )
+    if claim_lines:
+        parts += ["", "<b>По пунктам:</b>"] + claim_lines
+
+    missing = [
+        re.sub(r"\s+", " ", str(m or "")).strip()
+        for m in (result.missing_info or [])
+    ]
+    missing = [m for m in missing if m][:max_missing]
+    if missing:
+        parts += ["", "<b>Чего не хватает:</b>"]
+        for item in missing:
+            parts.append(f"• {html.escape(item[:(150 if compact else 200)])}")
+    return parts
+
+
+def render_main_html(result: ValidatedFactCheck, model_header: str) -> str:
+    parts = _factcheck_header_parts(result, model_header, compact=False)
     if result.evidence:
         parts.append("")
         parts.append(f"📚 <b>Источников:</b> {len(result.evidence)}")
@@ -559,17 +762,7 @@ def render_main_html(result: ValidatedFactCheck, model_header: str) -> str:
 
 def render_sources_html(result: ValidatedFactCheck, model_header: str) -> str:
     """Развёрнутый вид: разбор остаётся на месте, источники добавляются ниже."""
-    label = VERDICT_LABELS.get(result.verdict, VERDICT_LABELS["insufficient"])
-    emoji = VERDICT_EMOJI.get(result.verdict, "❓")
-    header_parts = [
-        model_header,
-        "",
-        f"{emoji} <b>Вердикт:</b> {html.escape(label)}",
-        _confidence_line(result),
-        "",
-        "<b>Разбор:</b>",
-        to_html(result.summary[:2600]),
-    ]
+    header_parts = _factcheck_header_parts(result, model_header, compact=True)
     if result.reasons:
         header_parts.append("")
         for reason in result.reasons:

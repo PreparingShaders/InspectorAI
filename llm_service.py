@@ -24,11 +24,13 @@ import usage_limits
 from config import (
     GEMINI_API_KEY, OPEN_ROUTER_API_KEY, WORKER_URL, NUTRITION_MODELS,
     DEFAULT_OPENROUTER_MODELS, GEMINI_MODELS, API_TIMEOUT, CHECK_WORDS, TRIGGERS,
-    get_system_prompt,
+    get_system_prompt, get_factcheck_planner_prompt,
 )
 from factcheck import (
     build_factcheck_message,
     claim_datetime_info_for_message,
+    fallback_factcheck_plan,
+    parse_factcheck_plan,
     validate_factcheck,
 )
 from llm_providers import GeminiProvider, OpenRouterProvider
@@ -465,6 +467,35 @@ def _extract_search_term(query: str) -> str:
     return text
 
 
+def _factcheck_planner_enabled() -> bool:
+    return os.getenv("FACTCHECK_PLANNER_ENABLED", "1").lower() in ("1", "true", "yes", "on")
+
+
+async def _plan_factcheck(claim_text: str, selected_model: str | None = None) -> dict:
+    """Первый вызов LLM: выделяет проверяемые утверждения и поисковые запросы.
+
+    При ошибке/невалидном ответе возвращает эвристический план, чтобы фактчек
+    не ломался из-за планировщика.
+    """
+    fallback = fallback_factcheck_plan(claim_text)
+    if not _factcheck_planner_enabled() or not (claim_text or "").strip():
+        return fallback
+
+    system_prompt = get_factcheck_planner_prompt()
+    for prov, model in _build_model_list(selected_model, "inspector"):
+        if not model_health.is_available(model):
+            continue
+        reply = await _try_complete(prov, model, system_prompt, [], claim_text, None)
+        if not reply:
+            continue
+        plan = parse_factcheck_plan(reply)
+        if plan and (plan.get("queries") or plan.get("claims")):
+            return plan
+        # Модель ответила, но не в формате плана — не тратим остальные модели.
+        break
+    return fallback
+
+
 async def process_llm(update, context, query, selected_model=None, selected_provider=None,
                       thread_id=None, mode="chat", image_data=None,
                       suppress_direct_reply=False, system_prompt_override: str | None = None,
@@ -566,9 +597,26 @@ async def _process_llm_inner(update, context, query, selected_model=None, select
     factcheck_claim_at = None
     factcheck_claim_explicit = False
     if mode == "inspector":
-        await _safe_edit_status(context, chat_id, status_msg, "🌐 Ищу информацию в сети...")
         search_term = _extract_search_term(query)
-        evidence_bundle = await get_web_evidence(search_term) if search_term else None
+        await _safe_edit_status(context, chat_id, status_msg, "🧠 Разбираю утверждение...")
+        plan = await _plan_factcheck(search_term or query, selected_model=selected_model)
+        plan_claims = [
+            re.sub(r"\s+", " ", str(c or "")).strip()
+            for c in (plan.get("claims") or [])[:3]
+        ]
+        plan_claims = [c for c in plan_claims if c]
+        queries = [
+            str(q or "").strip()
+            for q in (plan.get("queries") or [])[:4]
+        ]
+        queries = [q for q in queries if q]
+        if not queries:
+            queries = [claim[:200] for claim in plan_claims[:3]]
+        if not queries and search_term:
+            queries = [search_term]
+
+        await _safe_edit_status(context, chat_id, status_msg, "🌐 Ищу информацию в сети...")
+        evidence_bundle = await get_web_evidence(queries) if queries else None
         if evidence_bundle:
             if isinstance(evidence_bundle, EvidenceBundle):
                 web_data = evidence_bundle.context
@@ -584,7 +632,7 @@ async def _process_llm_inner(update, context, query, selected_model=None, select
                 context, chat_id, status_msg,
                 "⚠️ Свежих источников не нашлось, формирую вывод...",
             )
-            logger.info("Фактчек: поиск не дал результатов по запросу %r", search_term)
+            logger.info("Фактчек: поиск не дал результатов по запросам %r", queries)
             evidence_block = (
                 "ПОИСК НЕ ДАЛ РЕЗУЛЬТАТОВ. Доказательств нет.\n"
                 "Не называй утверждение фейком или ложью. Вердикт должен быть "
@@ -599,8 +647,16 @@ async def _process_llm_inner(update, context, query, selected_model=None, select
                 )
             except Exception as e:
                 logger.debug("Фактчек: не удалось определить дату утверждения: %s", e)
+        claims_block = ""
+        if plan_claims:
+            claims_block = (
+                "ПРОВЕРЯЕМЫЕ УТВЕРЖДЕНИЯ:\n"
+                + "\n".join(f"- {claim}" for claim in plan_claims)
+                + "\n\n"
+            )
         final_query = (
             f"ДОКАЗАТЕЛЬСТВА ИЗ СЕТИ:\n{evidence_block}\n\n"
+            f"{claims_block}"
             f"ЗАПРОС НА ПРОВЕРКУ:\n{query}"
         )
 

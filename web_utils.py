@@ -36,9 +36,13 @@ _NEWS_PERIOD = {"d": "1d", "w": "7d", "m": "30d", "y": "1y"}
 _NEWS_TIMEOUT = 8
 _NEWS_MAX_ITEMS = 5
 _MAX_TOTAL_RESULTS = 10
+_MAX_MULTI_RESULTS = 12
+_MAX_SEARCH_QUERIES = 4
 _PAGE_TIMEOUT = 6
 _PAGE_MAX_BYTES = 400_000
 _PAGE_MAX_FETCHES = 5
+_ARTICLE_TEXT_LIMIT = 12000
+_EXCERPT_MAX_CHARS = 1600
 _UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0 Safari/537.36"
@@ -52,7 +56,7 @@ class EvidenceBundle:
 
 
 class _ArticleHTMLParser(HTMLParser):
-    """Достаёт meta-теги, title, <time> и JSON-LD со страницы статьи."""
+    """Достаёт meta-теги, title, <time>, JSON-LD и абзацы текста страницы."""
 
     def __init__(self):
         super().__init__(convert_charrefs=True)
@@ -63,9 +67,15 @@ class _ArticleHTMLParser(HTMLParser):
         self._jsonld_buf: list[str] = []
         self._in_jsonld = False
         self.time_values: list[str] = []
+        self.paragraphs: list[str] = []
+        self._p_buf: list[str] | None = None
+        self._skip_depth = 0
 
     def handle_starttag(self, tag, attrs):
         attrs = {str(k).lower(): (v or "") for k, v in attrs}
+        tag = tag.lower()
+        if tag in ("script", "style", "noscript", "template", "svg"):
+            self._skip_depth += 1
         if tag == "meta":
             key = (attrs.get("property") or attrs.get("name") or attrs.get("itemprop") or "").strip().lower()
             content = (attrs.get("content") or attrs.get("value") or "").strip()
@@ -81,19 +91,32 @@ class _ArticleHTMLParser(HTMLParser):
             dt = (attrs.get("datetime") or attrs.get("content") or "").strip()
             if dt:
                 self.time_values.append(dt)
+        elif tag in ("p", "blockquote") and not self._skip_depth:
+            self._p_buf = []
 
     def handle_endtag(self, tag):
-        if tag == "title":
+        tag = tag.lower()
+        if tag in ("script", "style", "noscript", "template", "svg"):
+            if self._skip_depth > 0:
+                self._skip_depth -= 1
+            if tag == "script" and self._in_jsonld:
+                self._in_jsonld = False
+                self.jsonld_parts.append("".join(self._jsonld_buf))
+        elif tag == "title":
             self._in_title = False
-        elif tag == "script" and self._in_jsonld:
-            self._in_jsonld = False
-            self.jsonld_parts.append("".join(self._jsonld_buf))
+        elif tag in ("p", "blockquote") and self._p_buf is not None:
+            text = " ".join("".join(self._p_buf).split())
+            if len(text) >= 40:
+                self.paragraphs.append(text)
+            self._p_buf = None
 
     def handle_data(self, data):
         if self._in_jsonld:
             self._jsonld_buf.append(data)
         elif self._in_title:
             self.title_parts.append(data)
+        elif self._p_buf is not None and not self._skip_depth:
+            self._p_buf.append(data)
 
 
 def parse_published_datetime(value) -> datetime | None:
@@ -245,11 +268,13 @@ def _extract_article_meta(page_html: str) -> dict:
     source_name = re.sub(
         r"\s+", " ", html.unescape(parser.meta.get("og:site_name") or "")
     ).strip()
+    article_text = "\n".join(parser.paragraphs)[:_ARTICLE_TEXT_LIMIT]
     return {
         "published_dt": published_dt,
         "title": title,
         "snippet": description,
         "source": source_name,
+        "text": article_text,
     }
 
 
@@ -486,13 +511,15 @@ def _parse_google_news_rss(xml_bytes: bytes, max_items: int = _NEWS_MAX_ITEMS) -
     return results
 
 
-def _collect_results(ddgs_results: list[dict], news_results: list[dict]) -> list[dict]:
+def _collect_results(
+    ddgs_results: list[dict], news_results: list[dict], max_total: int = _MAX_TOTAL_RESULTS,
+) -> list[dict]:
     collected: list[dict] = []
     seen_titles: set[str] = set()
     seen_urls: set[str] = set()
 
     def _add(result: dict) -> bool:
-        if len(collected) >= _MAX_TOTAL_RESULTS:
+        if len(collected) >= max_total:
             return False
         title = (result.get("title") or "").strip()
         href = (result.get("href") or "").strip()
@@ -557,7 +584,59 @@ def _is_fetchable_url(url: str) -> bool:
     return True
 
 
-async def _enrich_results_with_pages(results: list[dict], max_pages: int = _PAGE_MAX_FETCHES) -> None:
+_WORD_RE = re.compile(r"[A-Za-z\u0410-\u042f\u0430-\u044f\u0401\u04510-9]{3,}")
+
+
+def _select_relevant_excerpt(text: str, query: str, max_chars: int = _EXCERPT_MAX_CHARS) -> str:
+    """Выбирает из текста статьи абзацы, наиболее релевантные запросу."""
+    text = (text or "").strip()
+    if not text:
+        return ""
+    paragraphs = [p.strip() for p in text.split("\n") if p.strip()]
+    if not paragraphs:
+        return ""
+    tokens: list[str] = []
+    seen_tokens: set[str] = set()
+    for word in _WORD_RE.findall((query or "").lower().replace("ё", "е")):
+        key = word[:5]
+        if key not in seen_tokens:
+            seen_tokens.add(key)
+            tokens.append(key)
+        if len(tokens) >= 12:
+            break
+    if not tokens:
+        return text[:max_chars]
+
+    scored: list[tuple[int, int]] = []
+    for idx, paragraph in enumerate(paragraphs):
+        low = paragraph.lower().replace("ё", "е")
+        score = sum(1 for token in tokens if token in low)
+        if idx == 0:
+            # Ведущий абзац новости обычно содержит суть события.
+            score += 1
+        scored.append((score, idx))
+
+    chosen: list[int] = []
+    total = 0
+    for score, idx in sorted(scored, key=lambda x: (-x[0], x[1])):
+        if score <= 0 and chosen:
+            break
+        piece_len = len(paragraphs[idx]) + (1 if chosen else 0)
+        if total + piece_len > max_chars:
+            continue
+        chosen.append(idx)
+        total += piece_len
+        if total >= max_chars:
+            break
+    if not chosen:
+        return text[:max_chars]
+    excerpt = "\n".join(paragraphs[i] for i in sorted(set(chosen)))
+    return excerpt[:max_chars]
+
+
+async def _enrich_results_with_pages(
+    results: list[dict], max_pages: int = _PAGE_MAX_FETCHES, query: str = "",
+) -> None:
     indexes = [i for i, r in enumerate(results) if _is_fetchable_url(r.get("href", ""))][:max_pages]
     if not indexes:
         return
@@ -578,6 +657,14 @@ async def _enrich_results_with_pages(results: list[dict], max_pages: int = _PAGE
             r["title"] = meta["title"]
         if meta.get("source") and not r.get("source"):
             r["source"] = meta["source"]
+        article_text = (meta.get("text") or "").strip()
+        if article_text:
+            r["text"] = article_text
+            excerpt = _select_relevant_excerpt(
+                article_text, f"{query} {r.get('title', '')}".strip(),
+            )
+            if excerpt:
+                r["excerpt"] = excerpt
 
 
 def _format_context(sources: list[dict]) -> str:
@@ -597,6 +684,7 @@ def _format_context(sources: list[dict]) -> str:
         sid = src.get("id") or f"S{len(context_parts) + 1}"
         title = (src.get("title") or "").strip() or "Без заголовка"
         body = (src.get("body") or src.get("snippet") or "").strip()
+        excerpt = (src.get("excerpt") or "").strip()
         published = (src.get("published_at") or _format_dt(src.get("published_dt"))).strip()
         parts = [
             f"[{sid}] {title}",
@@ -604,7 +692,9 @@ def _format_context(sources: list[dict]) -> str:
         ]
         if source:
             parts.append(f"Издание: {source}")
-        if body:
+        if excerpt:
+            parts.append(f"Текст статьи (релевантный фрагмент): {excerpt}")
+        elif body:
             parts.append(f"Фрагмент: {body[:1200]}")
         parts.append(f"URL: {href}")
         context_parts.append("\n".join(parts))
@@ -618,37 +708,67 @@ def _format_context(sources: list[dict]) -> str:
     )
 
 
+def _normalize_queries(query) -> list[str]:
+    raw = [query] if isinstance(query, str) else list(query or [])
+    queries: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        clean = re.sub(r"\s+", " ", str(item or "").replace('"', "").replace("'", "")).strip()
+        if not clean:
+            continue
+        key = clean.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        queries.append(clean[:200])
+        if len(queries) >= _MAX_SEARCH_QUERIES:
+            break
+    return queries
+
+
 async def get_web_evidence(
-    query: str,
+    query: str | list[str],
     period: str = "w",
     *,
     fetch_pages: bool = True,
 ) -> EvidenceBundle | None:
     try:
-        clean_q = query.replace('"', "").replace("'", "").strip()
-        if not clean_q:
+        queries = _normalize_queries(query)
+        if not queries:
             return None
-        refined_query = f'"{clean_q[:120]}" (фактчек OR проверка OR подробности OR разоблачение)'
 
-        ddgs_task = asyncio.to_thread(_search_ddgs_sync, refined_query, clean_q, period)
-        news_task = asyncio.to_thread(_search_news_sync, clean_q, period)
-        ddgs_res, news_res = await asyncio.gather(
-            ddgs_task, news_task, return_exceptions=True
-        )
+        tasks = []
+        for idx, clean_q in enumerate(queries):
+            if idx == 0:
+                refined_query = (
+                    f'"{clean_q[:120]}" (фактчек OR проверка OR подробности OR разоблачение)'
+                )
+            else:
+                refined_query = clean_q[:160]
+            tasks.append(asyncio.to_thread(_search_ddgs_sync, refined_query, clean_q, period))
+            tasks.append(asyncio.to_thread(_search_news_sync, clean_q, period))
 
-        if isinstance(ddgs_res, Exception):
-            logger.warning("Ошибка DDGS в get_web_evidence: %s", ddgs_res)
-            ddgs_res = []
-        if isinstance(news_res, Exception):
-            logger.warning("Ошибка Google News RSS в get_web_evidence: %s", news_res)
-            news_res = []
+        outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+        ddgs_res: list[dict] = []
+        news_res: list[dict] = []
+        for i, outcome in enumerate(outcomes):
+            if isinstance(outcome, Exception):
+                logger.warning("Ошибка поиска в get_web_evidence: %s", outcome)
+                continue
+            if not outcome:
+                continue
+            if i % 2 == 0:
+                ddgs_res.extend(outcome)
+            else:
+                news_res.extend(outcome)
 
-        results = _collect_results(ddgs_res or [], news_res or [])
+        max_total = _MAX_TOTAL_RESULTS if len(queries) == 1 else _MAX_MULTI_RESULTS
+        results = _collect_results(ddgs_res, news_res, max_total=max_total)
         if not results:
             return None
 
         if fetch_pages:
-            await _enrich_results_with_pages(results)
+            await _enrich_results_with_pages(results, query=" ".join(queries))
 
         for idx, item in enumerate(results, start=1):
             item["id"] = f"S{idx}"
