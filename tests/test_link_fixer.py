@@ -105,6 +105,9 @@ async def test_instagram_reel_sends_native_video(tmp_path, monkeypatch):
     assert kwargs["parse_mode"] == "HTML"
     assert kwargs["supports_streaming"] is True
     assert kwargs["message_thread_id"] == 55
+    assert kwargs["width"] == 720
+    assert kwargs["height"] == 1280
+    assert kwargs["duration"] == 12
     assert "От" in kwargs["caption"] and "Алексей" in kwargs["caption"]
     assert "Смотри" in kwargs["caption"] and "и всё" in kwargs["caption"]
     assert (

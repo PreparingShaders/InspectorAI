@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import struct
 import threading
 import time
 from pathlib import Path
@@ -38,6 +39,135 @@ def _max_video_bytes() -> int:
     except ValueError:
         mb = DEFAULT_MAX_VIDEO_MB
     return max(1, mb) * 1024 * 1024
+
+
+_MP4_CONTAINER_BOXES = {b"moov", b"trak", b"mdia", b"minf", b"stbl", b"edts", b"udta"}
+
+
+def _iter_mp4_boxes(buf: bytes, start: int = 0, end: int | None = None):
+    """Итерирует ISO BMFF-боксы (mp4) в диапазоне [start, end)."""
+    end = len(buf) if end is None else end
+    i = start
+    while i + 8 <= end:
+        size, box_type = struct.unpack(">I4s", buf[i:i + 8])
+        header = 8
+        if size == 1:
+            if i + 16 > end:
+                break
+            size = struct.unpack(">Q", buf[i + 8:i + 16])[0]
+            header = 16
+        elif size == 0:
+            size = end - i
+        if size < header or i + size > end:
+            break
+        yield box_type, i + header, i + size
+        i += size
+
+
+def _find_mp4_boxes(buf: bytes, start: int, end: int, target: bytes):
+    for box_type, payload_start, box_end in _iter_mp4_boxes(buf, start, end):
+        if box_type == target:
+            yield payload_start, box_end
+        if box_type in _MP4_CONTAINER_BOXES:
+            yield from _find_mp4_boxes(buf, payload_start, box_end, target)
+
+
+def _parse_tkhd_dims(payload: bytes) -> tuple[int, int] | None:
+    if len(payload) < 84:
+        return None
+    version = payload[0]
+    if version == 1:
+        if len(payload) < 96:
+            return None
+        matrix_off, dims_off = 52, 88
+    else:
+        matrix_off, dims_off = 40, 76
+    matrix = struct.unpack(">9i", payload[matrix_off:matrix_off + 36])
+    width_raw, height_raw = struct.unpack(">II", payload[dims_off:dims_off + 8])
+    width, height = width_raw / 65536.0, height_raw / 65536.0
+    if width <= 0 or height <= 0:
+        return None
+    # Если дорожка повёрнута на 90/270 градусов, реальные пропорции меняются местами.
+    a, b, c, d = matrix[0], matrix[1], matrix[3], matrix[4]
+    half = 65536 * 0.5
+    rotated = abs(a) < half and abs(d) < half and abs(b) > half and abs(c) > half
+    w, h = int(round(width)), int(round(height))
+    if rotated:
+        w, h = h, w
+    return w, h
+
+
+def _probe_mp4_metadata(path: str) -> dict[str, Any]:
+    """Достаёт реальные ширину, высоту и длительность из mp4.
+
+    yt-dlp для progressive-форматов Instagram (format_id 1/2/3) не отдаёт
+    width/height/duration, а без них Telegram на телефоне может растянуть
+    вертикальный ролик в квадрат.
+    """
+    result: dict[str, Any] = {}
+    try:
+        with open(path, "rb") as f:
+            file_size = os.fstat(f.fileno()).st_size
+            pos = 0
+            moov: bytes | None = None
+            while pos + 8 <= file_size:
+                f.seek(pos)
+                header = f.read(8)
+                if len(header) < 8:
+                    break
+                size, box_type = struct.unpack(">I4s", header)
+                header_size = 8
+                if size == 1:
+                    ext = f.read(8)
+                    if len(ext) < 8:
+                        break
+                    size = struct.unpack(">Q", ext)[0]
+                    header_size = 16
+                elif size == 0:
+                    size = file_size - pos
+                if size < header_size or pos + size > file_size:
+                    break
+                if box_type == b"moov":
+                    f.seek(pos + header_size)
+                    moov = f.read(size - header_size)
+                    break
+                pos += size
+
+        if not moov:
+            return result
+
+        for payload_start, box_end in _find_mp4_boxes(moov, 0, len(moov), b"mvhd"):
+            payload = moov[payload_start:box_end]
+            if len(payload) >= 20:
+                if payload[0] == 1 and len(payload) >= 32:
+                    timescale = struct.unpack(">I", payload[20:24])[0]
+                    duration = struct.unpack(">Q", payload[24:32])[0]
+                else:
+                    timescale = struct.unpack(">I", payload[12:16])[0]
+                    duration = struct.unpack(">I", payload[16:20])[0]
+                if timescale > 0 and duration > 0:
+                    result["duration"] = int(round(duration / timescale))
+            break
+
+        for box_type, trak_start, trak_end in _iter_mp4_boxes(moov):
+            if box_type != b"trak":
+                continue
+            is_video = False
+            for hs, he in _find_mp4_boxes(moov, trak_start, trak_end, b"hdlr"):
+                handler = moov[hs:he]
+                if len(handler) >= 12 and handler[8:12] == b"vide":
+                    is_video = True
+                    break
+            if not is_video:
+                continue
+            for ts, te in _find_mp4_boxes(moov, trak_start, trak_end, b"tkhd"):
+                dims = _parse_tkhd_dims(moov[ts:te])
+                if dims:
+                    result["width"], result["height"] = dims
+                    return result
+    except Exception:
+        logger.debug("Не удалось прочитать метаданные mp4: %s", path, exc_info=True)
+    return result
 
 
 def _format_selector() -> str:
@@ -188,11 +318,12 @@ def _download_sync(
         if not (is_mp4 or is_webm):
             raise InstagramMediaError("файл не похож на видео")
 
+        probe = _probe_mp4_metadata(str(path))
         return {
             "path": str(path),
-            "width": info.get("width"),
-            "height": info.get("height"),
-            "duration": info.get("duration"),
+            "width": info.get("width") or probe.get("width"),
+            "height": info.get("height") or probe.get("height"),
+            "duration": info.get("duration") or probe.get("duration"),
             "uploader": info.get("uploader") or info.get("channel"),
             "title": info.get("title"),
             "webpage_url": info.get("webpage_url") or url,

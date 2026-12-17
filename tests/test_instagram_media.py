@@ -1,3 +1,4 @@
+import struct
 import sys
 import types
 from pathlib import Path
@@ -6,6 +7,65 @@ from types import SimpleNamespace
 import pytest
 
 import instagram_media
+
+
+def _box(box_type: bytes, payload: bytes) -> bytes:
+    return struct.pack(">I4s", len(payload) + 8, box_type) + payload
+
+
+def _make_mp4(
+    width: int = 576,
+    height: int = 1024,
+    duration_sec: int = 71,
+    matrix=None,
+) -> bytes:
+    mvhd = bytearray(100)
+    struct.pack_into(">I", mvhd, 12, 1000)
+    struct.pack_into(">I", mvhd, 16, duration_sec * 1000)
+    tkhd = bytearray(84)
+    struct.pack_into(">I", tkhd, 12, 1)
+    struct.pack_into(">I", tkhd, 20, duration_sec * 1000)
+    struct.pack_into(
+        ">9i",
+        tkhd,
+        40,
+        *(matrix or (65536, 0, 0, 0, 65536, 0, 0, 0, 1073741824)),
+    )
+    struct.pack_into(">II", tkhd, 76, width << 16, height << 16)
+    hdlr = bytearray(24)
+    hdlr[8:12] = b"vide"
+    trak = _box(b"tkhd", bytes(tkhd)) + _box(b"mdia", _box(b"hdlr", bytes(hdlr)))
+    moov = _box(b"moov", _box(b"mvhd", bytes(mvhd)) + _box(b"trak", trak))
+    return _box(b"ftyp", b"isom" + b"\x00" * 8) + moov
+
+
+def test_probe_mp4_metadata_reads_dimensions_and_duration(tmp_path):
+    path = tmp_path / "reel.mp4"
+    path.write_bytes(_make_mp4(width=576, height=1024, duration_sec=71))
+
+    assert instagram_media._probe_mp4_metadata(str(path)) == {
+        "duration": 71,
+        "width": 576,
+        "height": 1024,
+    }
+
+
+def test_probe_mp4_metadata_swaps_rotated_track(tmp_path):
+    path = tmp_path / "rotated.mp4"
+    rotated_matrix = (0, 65536, 0, -65536, 0, 0, 0, 0, 1073741824)
+    path.write_bytes(
+        _make_mp4(width=1024, height=576, duration_sec=10, matrix=rotated_matrix)
+    )
+
+    meta = instagram_media._probe_mp4_metadata(str(path))
+    assert meta["width"] == 576 and meta["height"] == 1024
+
+
+def test_probe_mp4_metadata_handles_garbage(tmp_path):
+    path = tmp_path / "bad.mp4"
+    path.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 64)
+    assert instagram_media._probe_mp4_metadata(str(path)) == {}
+    assert instagram_media._probe_mp4_metadata(str(tmp_path / "missing.mp4")) == {}
 
 
 def _fake_ytdlp(
@@ -74,6 +134,48 @@ def test_download_sync_picks_progressive_mp4(monkeypatch, tmp_path):
     assert opts["max_filesize"] == 45 * 1024 * 1024
     assert opts["noplaylist"] is True
     assert opts["compat_opts"] == ["no-certifi"]
+
+
+def test_download_sync_fills_missing_dims_from_mp4(monkeypatch, tmp_path):
+    mp4 = _make_mp4(width=576, height=1024, duration_sec=71)
+    captured = _fake_ytdlp(
+        monkeypatch,
+        info={"width": None, "height": None, "duration": None},
+    )
+
+    class FakeYDLWithRealMp4:
+        def __init__(self, opts):
+            captured["opts"] = opts
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def extract_info(self, url, download=True):
+            dest = Path(captured["opts"]["outtmpl"].replace("%(ext)s", "mp4"))
+            dest.write_bytes(mp4)
+            return {
+                "width": None,
+                "height": None,
+                "duration": None,
+                "vcodec": "avc1",
+                "acodec": None,
+                "webpage_url": url,
+            }
+
+    module = types.ModuleType("yt_dlp")
+    module.YoutubeDL = FakeYDLWithRealMp4
+    monkeypatch.setitem(sys.modules, "yt_dlp", module)
+
+    media = instagram_media._download_sync(
+        "https://www.instagram.com/reel/ABC/", str(tmp_path)
+    )
+
+    assert media["width"] == 576
+    assert media["height"] == 1024
+    assert media["duration"] == 71
 
 
 def test_download_sync_retries_transient_failure(monkeypatch, tmp_path):
