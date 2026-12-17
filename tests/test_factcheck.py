@@ -25,6 +25,12 @@ SAMPLE_RSS = """<?xml version="1.0" encoding="UTF-8"?>
 </channel></rss>""".encode("utf-8")
 
 
+def _stub_extra_evidence_sources(monkeypatch):
+    monkeypatch.setattr(web_utils, "_search_media_rss_sync", lambda q: [])
+    monkeypatch.setattr(web_utils, "_search_gdelt_sync", lambda q: [])
+    monkeypatch.setattr(web_utils, "_search_factcheck_tools_sync", lambda q: [])
+
+
 def test_parse_google_news_rss_extracts_date_source_and_snippet():
     items = web_utils._parse_google_news_rss(SAMPLE_RSS)
     assert len(items) == 1
@@ -50,6 +56,7 @@ async def test_web_context_combines_ddgs_and_fresh_news(monkeypatch):
 
     monkeypatch.setattr(web_utils, "_search_ddgs_sync", fake_ddgs)
     monkeypatch.setattr(web_utils, "_search_news_sync", fake_news)
+    _stub_extra_evidence_sources(monkeypatch)
 
     context = await web_utils.get_web_context("цены выросли на 5%")
     assert context is not None
@@ -70,6 +77,7 @@ async def test_web_context_keeps_news_when_ddgs_fails(monkeypatch):
 
     monkeypatch.setattr(web_utils, "_search_ddgs_sync", broken_ddgs)
     monkeypatch.setattr(web_utils, "_search_news_sync", fake_news)
+    _stub_extra_evidence_sources(monkeypatch)
 
     context = await web_utils.get_web_context("свежая новость")
     assert context is not None
@@ -81,6 +89,7 @@ async def test_web_context_keeps_news_when_ddgs_fails(monkeypatch):
 async def test_web_context_returns_none_when_no_results(monkeypatch):
     monkeypatch.setattr(web_utils, "_search_ddgs_sync", lambda *a, **k: [])
     monkeypatch.setattr(web_utils, "_search_news_sync", lambda *a, **k: [])
+    _stub_extra_evidence_sources(monkeypatch)
     assert await web_utils.get_web_context("   ") is None
     assert await web_utils.get_web_context("несуществующий запрос") is None
 
@@ -238,6 +247,7 @@ async def test_get_web_evidence_enriches_sources_with_page_dates(monkeypatch):
         "snippet": "Полное описание статьи",
         "source": "РБК",
     })
+    _stub_extra_evidence_sources(monkeypatch)
 
     bundle = await web_utils.get_web_evidence("цены выросли")
     assert bundle is not None
@@ -684,6 +694,7 @@ async def test_get_web_evidence_runs_multiple_queries_and_reads_article_text(mon
 
     monkeypatch.setattr(web_utils, "_search_ddgs_sync", fake_ddgs)
     monkeypatch.setattr(web_utils, "_search_news_sync", lambda *a, **k: [])
+    _stub_extra_evidence_sources(monkeypatch)
     article_text = (
         "Погода в Москве в среду останется облачной, без осадков.\n"
         "Центральный банк принял решение сохранить ключевую ставку 15 декабря.\n"
@@ -823,3 +834,206 @@ def test_inspector_prompt_requires_reasoning_and_structured_fields():
     assert "частичные доказательства" in prompt
     planner = config.get_factcheck_planner_prompt()
     assert "claims" in planner and "queries" in planner
+
+
+# ─── Бесплатные источники: DDGS без Yandex, RSS СМИ, GDELT ──
+
+def test_search_ddgs_uses_working_backends_without_yandex(monkeypatch):
+    calls = []
+
+    class FakeDDGS:
+        def __init__(self, *a, **k):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def text(self, query, **kwargs):
+            calls.append((query, kwargs))
+            return [{"title": "T", "body": "B", "href": "https://example.com/1"}]
+
+    monkeypatch.setattr(web_utils, "DDGS", FakeDDGS)
+    results = web_utils._search_ddgs_sync("refined", "clean", "w")
+    assert results and results[0]["href"] == "https://example.com/1"
+    assert calls[0][1]["backend"] == "yahoo,startpage"
+    assert all("yandex" not in c[1]["backend"] for c in calls)
+
+
+def test_parse_feed_xml_reads_rss_and_atom():
+    rss = """<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel><item>
+      <title>ЦБ сохранил ключевую ставку</title>
+      <link>https://ria.ru/news/1</link>
+      <description>&lt;p&gt;Регулятор сохранил ставку.&lt;/p&gt;</description>
+      <pubDate>Wed, 16 Dec 2026 14:00:00 GMT</pubDate>
+    </item></channel></rss>""".encode("utf-8")
+    items = web_utils._parse_feed_xml(rss, "РИА Новости", "https://ria.ru")
+    assert len(items) == 1
+    assert items[0]["title"] == "ЦБ сохранил ключевую ставку"
+    assert items[0]["href"] == "https://ria.ru/news/1"
+    assert items[0]["body"] == "Регулятор сохранил ставку."
+    assert items[0]["published_dt"] == datetime(2026, 12, 16, 14, 0, tzinfo=timezone.utc)
+    assert items[0]["source"] == "РИА Новости"
+
+    atom = """<?xml version="1.0" encoding="utf-8"?>
+    <feed xmlns="http://www.w3.org/2005/Atom"><entry>
+      <title>Atom новость</title>
+      <link href="https://example.com/atom/1"/>
+      <summary>Краткое описание</summary>
+      <published>2026-12-16T10:00:00Z</published>
+    </entry></feed>""".encode("utf-8")
+    atom_items = web_utils._parse_feed_xml(atom, "Example")
+    assert len(atom_items) == 1
+    assert atom_items[0]["href"] == "https://example.com/atom/1"
+    assert atom_items[0]["published_dt"] == datetime(2026, 12, 16, 10, 0, tzinfo=timezone.utc)
+
+
+def test_search_media_rss_filters_by_query_and_caches_feeds(monkeypatch):
+    web_utils._MEDIA_FEED_CACHE.clear()
+    now = datetime.now(timezone.utc)
+    feed_items = [
+        {
+            "title": "ЦБ сохранил ключевую ставку",
+            "href": "https://ria.ru/news/1",
+            "body": "Регулятор сохранил ставку.",
+            "published_dt": now,
+            "published_at": web_utils._format_dt(now),
+            "source": "РИА Новости",
+            "source_url": "https://ria.ru",
+        },
+        {
+            "title": "Погода в Москве на выходные",
+            "href": "https://ria.ru/news/2",
+            "body": "Ожидается снег.",
+            "published_dt": now,
+            "published_at": web_utils._format_dt(now),
+            "source": "РИА Новости",
+            "source_url": "https://ria.ru",
+        },
+    ]
+    fetch_calls = []
+
+    def fake_fetch(name, url, timeout=6):
+        fetch_calls.append(url)
+        return feed_items
+
+    monkeypatch.setattr(web_utils, "_MEDIA_FEEDS", [("РИА Новости", "https://ria.ru/rss")])
+    monkeypatch.setattr(web_utils, "_fetch_feed_sync", fake_fetch)
+
+    first = web_utils._search_media_rss_sync("ЦБ сохранил ключевую ставку")
+    second = web_utils._search_media_rss_sync("ЦБ сохранил ключевую ставку")
+    web_utils._MEDIA_FEED_CACHE.clear()
+    assert len(first) == 1
+    assert first[0]["href"] == "https://ria.ru/news/1"
+    assert len(second) == 1
+    # Лента закэширована: повторный поиск не ходит в сеть.
+    assert len(fetch_calls) == 1
+
+
+def test_search_gdelt_parses_articles_and_backs_off_on_429(monkeypatch):
+    monkeypatch.setattr(web_utils, "_GDELT_COOLDOWN_UNTIL", 0.0)
+    calls = []
+
+    class FakeResp:
+        def __init__(self, status_code, payload=None, text=""):
+            self.status_code = status_code
+            self._payload = payload
+            self.text = text
+
+        def json(self):
+            return self._payload
+
+    def fake_get(url, params=None, timeout=None, headers=None):
+        calls.append(params)
+        payload = {
+            "articles": [{
+                "url": "https://www.rbc.ru/news/7",
+                "title": "ЦБ сохранил ставку",
+                "seendate": "20261216T140000Z",
+                "domain": "rbc.ru",
+            }],
+        }
+        return FakeResp(200, payload, json.dumps(payload))
+
+    monkeypatch.setattr(web_utils.requests, "get", fake_get)
+    results = web_utils._search_gdelt_sync("ЦБ сохранил ставку")
+    assert len(results) == 1
+    assert results[0]["href"] == "https://www.rbc.ru/news/7"
+    assert results[0]["source"] == "rbc.ru"
+    assert results[0]["published_dt"] == datetime(2026, 12, 16, 14, 0, tzinfo=timezone.utc)
+    assert "ЦБ сохранил ставку" in calls[0]["query"]
+
+    # 429 включает cooldown: следующий вызов не идёт в сеть.
+    monkeypatch.setattr(web_utils, "_GDELT_COOLDOWN_UNTIL", 0.0)
+    calls.clear()
+    monkeypatch.setattr(
+        web_utils.requests, "get",
+        lambda *a, **k: FakeResp(429, None, "Please limit requests"),
+    )
+    assert web_utils._search_gdelt_sync("ЦБ сохранил ставку") == []
+    assert web_utils._GDELT_COOLDOWN_UNTIL > 0
+    assert web_utils._search_gdelt_sync("ЦБ сохранил ставку") == []
+
+
+def test_search_factcheck_tools_parses_reviews(monkeypatch):
+    monkeypatch.delenv("GOOGLE_FACTCHECK_API_KEY", raising=False)
+    monkeypatch.setattr(
+        web_utils.requests, "get",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("no key — no request")),
+    )
+    assert web_utils._search_factcheck_tools_sync("ЦБ ставка") == []
+
+    monkeypatch.setenv("GOOGLE_FACTCHECK_API_KEY", "test-key")
+
+    class FakeResp:
+        status_code = 200
+
+        def json(self):
+            return {
+                "claims": [{
+                    "text": "ЦБ отменил ключевую ставку",
+                    "claimReview": [{
+                        "url": "https://provereno.media/factcheck/1",
+                        "title": "Проверяем слух о ставке",
+                        "reviewDate": "2026-12-16T12:00:00Z",
+                        "textualRating": "Ложь",
+                        "publisher": {"name": "Provereno.Media", "site": "provereno.media"},
+                    }],
+                }],
+            }
+
+    monkeypatch.setattr(web_utils.requests, "get", lambda *a, **k: FakeResp())
+    results = web_utils._search_factcheck_tools_sync("ЦБ отменил ключевую ставку")
+    assert len(results) == 1
+    assert results[0]["href"] == "https://provereno.media/factcheck/1"
+    assert results[0]["source"] == "Provereno.Media"
+    assert "Ложь" in results[0]["body"]
+    assert results[0]["published_dt"] == datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
+
+
+@pytest.mark.asyncio
+async def test_get_web_evidence_limits_news_rss_queries(monkeypatch):
+    monkeypatch.setattr(web_utils, "_NEWS_QUERY_STAGGER", 0.0)
+    news_calls = []
+
+    def fake_news(clean, period):
+        news_calls.append(clean)
+        return []
+
+    def fake_ddgs(refined, clean, period):
+        return [{
+            "title": f"Новость {clean}",
+            "body": "Сниппет",
+            "href": f"https://example.com/{clean}",
+        }]
+
+    monkeypatch.setattr(web_utils, "_search_news_sync", fake_news)
+    monkeypatch.setattr(web_utils, "_search_ddgs_sync", fake_ddgs)
+    _stub_extra_evidence_sources(monkeypatch)
+
+    bundle = await web_utils.get_web_evidence(["q1", "q2", "q3", "q4"], fetch_pages=False)
+    assert bundle is not None
+    assert news_calls == ["q1", "q2"]

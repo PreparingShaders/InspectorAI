@@ -11,13 +11,14 @@ import asyncio
 import html
 import json
 import logging
+import os
 import re
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 
@@ -35,6 +36,8 @@ TRUSTED_SITES = [
 _NEWS_PERIOD = {"d": "1d", "w": "7d", "m": "30d", "y": "1y"}
 _NEWS_TIMEOUT = 8
 _NEWS_MAX_ITEMS = 5
+_MAX_NEWS_QUERIES = 2
+_NEWS_QUERY_STAGGER = 0.4
 _MAX_TOTAL_RESULTS = 10
 _MAX_MULTI_RESULTS = 12
 _MAX_SEARCH_QUERIES = 4
@@ -43,6 +46,27 @@ _PAGE_MAX_BYTES = 400_000
 _PAGE_MAX_FETCHES = 5
 _ARTICLE_TEXT_LIMIT = 12000
 _EXCERPT_MAX_CHARS = 1600
+
+_MEDIA_FEEDS = [
+    ("РИА Новости", "https://ria.ru/export/rss2/archive/index.xml"),
+    ("ТАСС", "https://tass.ru/rss/v2.xml"),
+    ("РБК", "https://rssexport.rbc.ru/rbcnews/news/30/full.rss"),
+    ("Интерфакс", "https://www.interfax.ru/rss.asp"),
+    ("Коммерсантъ", "https://www.kommersant.ru/RSS/news.xml"),
+    ("Лента.ру", "https://lenta.ru/rss/news"),
+    ("Meduza", "https://meduza.io/rss/all"),
+    ("BBC Russian", "https://feeds.bbci.co.uk/russian/rss.xml"),
+    ("Газета.ру", "https://www.gazeta.ru/export/rss/first.xml"),
+]
+_MEDIA_FEED_TTL = 300.0
+_MEDIA_FEED_TIMEOUT = 6
+_MEDIA_FEED_MAX_AGE = timedelta(days=14)
+_MEDIA_FEED_MAX_RESULTS = 5
+_GDELT_TIMEOUT = 8
+_GDELT_COOLDOWN = 30.0
+_MEDIA_FEED_CACHE: dict[str, tuple[float, list[dict]]] = {}
+_GDELT_COOLDOWN_UNTIL = 0.0
+
 _UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0 Safari/537.36"
@@ -336,16 +360,13 @@ def _decode_html(raw: bytes, encoding: str | None) -> str:
 def _search_ddgs_sync(refined_query: str, clean_q: str, period: str) -> list[dict]:
     """DDGS с перебором рабочих бэкендов.
 
-    DuckDuckGo-бэкенд периодически падает с SSL-ошибкой (VPN/прокси/сеть),
-    поэтому используем Yahoo/Yandex и не подмешиваем duckduckgo.
+    В ddgs 9.16 движок yandex отключён (disabled=True), а DuckDuckGo периодически
+    падает с SSL-ошибкой (VPN/прокси/сеть), поэтому используем yahoo/startpage.
     """
-    # Внимание: в установленной версии ddgs нет backend 'bing' (это Bing-новости
-    # через RSS), а 'auto' включает duckduckgo с его SSL-сбоем. Используем только
-    # реально доступные и стабильные движки.
     attempts = [
-        ("yahoo,yandex", refined_query, 8),
-        ("yahoo,yandex", clean_q[:100], 5),
-        ("yandex", clean_q[:100], 5),
+        ("yahoo,startpage", refined_query, 8),
+        ("yahoo,startpage", clean_q[:100], 5),
+        ("yahoo", clean_q[:100], 5),
     ]
     last_error: Exception | None = None
     for backend, query, max_results in attempts:
@@ -378,13 +399,19 @@ def _search_google_news_sync(clean_q: str, period: str) -> list[dict]:
         + urllib.parse.quote_plus(query)
         + "&hl=ru&gl=RU&ceid=RU:ru"
     )
-    resp = requests.get(
-        url,
-        timeout=_NEWS_TIMEOUT,
-        headers={"User-Agent": _UA},
-    )
-    resp.raise_for_status()
-    return _parse_google_news_rss(resp.content)
+    for attempt in range(2):
+        resp = requests.get(
+            url,
+            timeout=_NEWS_TIMEOUT,
+            headers={"User-Agent": _UA},
+        )
+        if resp.status_code == 429 and attempt == 0:
+            # При нескольких запросах Google News часто отвечает 429 — одна пауза и повтор.
+            time.sleep(1.5)
+            continue
+        resp.raise_for_status()
+        return _parse_google_news_rss(resp.content)
+    return []
 
 
 def _parse_bing_news_rss(xml_bytes: bytes, max_items: int = _NEWS_MAX_ITEMS) -> list[dict]:
@@ -511,6 +538,274 @@ def _parse_google_news_rss(xml_bytes: bytes, max_items: int = _NEWS_MAX_ITEMS) -
     return results
 
 
+def _strip_html_text(value: str) -> str:
+    text = re.sub(r"<[^>]+>", " ", html.unescape(value or ""))
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _feed_child_text(item, names: tuple[str, ...]) -> str:
+    for child in list(item):
+        tag = str(child.tag).split("}")[-1].lower()
+        if tag in names:
+            text = (child.text or "").strip()
+            if text:
+                return text
+    return ""
+
+
+def _feed_child_link(item) -> str:
+    for child in list(item):
+        tag = str(child.tag).split("}")[-1].lower()
+        if tag == "link":
+            href = (child.attrib.get("href") or "").strip()
+            if href:
+                return href
+            text = (child.text or "").strip()
+            if text:
+                return text
+    return ""
+
+
+def _parse_feed_xml(xml_bytes: bytes, source_name: str, source_url: str = "") -> list[dict]:
+    """Парсит RSS 2.0 или Atom-ленту в список результатов поиска."""
+    try:
+        root = ET.fromstring(xml_bytes)
+    except ET.ParseError as e:
+        logger.debug("Не удалось разобрать RSS %s: %s", source_url or source_name, e)
+        return []
+
+    entries = root.findall(".//item")
+    if not entries:
+        entries = [el for el in root.iter() if str(el.tag).split("}")[-1].lower() == "entry"]
+
+    results: list[dict] = []
+    for item in entries[:80]:
+        title = _strip_html_text(_feed_child_text(item, ("title",)))
+        href = _feed_child_link(item)
+        if not title or not href.lower().startswith(("http://", "https://")):
+            continue
+        body = _strip_html_text(
+            _feed_child_text(item, ("description", "summary", "content", "encoded"))
+        )
+        published_raw = _feed_child_text(item, ("pubdate", "published", "updated", "date"))
+        published_dt = parse_published_datetime(published_raw)
+        results.append({
+            "title": title[:300],
+            "href": href,
+            "body": body[:800],
+            "published_dt": published_dt,
+            "published_at": _format_dt(published_dt) if published_dt else (published_raw or "не указана"),
+            "source": source_name,
+            "source_url": source_url,
+        })
+    return results
+
+
+def _fetch_feed_sync(name: str, url: str, timeout: float = _MEDIA_FEED_TIMEOUT) -> list[dict]:
+    resp = requests.get(
+        url,
+        timeout=timeout,
+        headers={
+            "User-Agent": _UA,
+            "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.5",
+        },
+    )
+    resp.raise_for_status()
+    return _parse_feed_xml(resp.content, name, url)
+
+
+def _get_feed_items(name: str, url: str, now_ts: float | None = None) -> list[dict]:
+    now_ts = time.time() if now_ts is None else now_ts
+    cached = _MEDIA_FEED_CACHE.get(url)
+    if cached and now_ts - cached[0] < _MEDIA_FEED_TTL:
+        return cached[1]
+    try:
+        items = _fetch_feed_sync(name, url)
+    except Exception as e:
+        logger.debug("RSS %s недоступен: %s", name, e)
+        items = []
+    _MEDIA_FEED_CACHE[url] = (now_ts, items)
+    return items
+
+
+def _search_media_rss_sync(query: str) -> list[dict]:
+    """Ищет совпадения по свежим новостям из RSS крупных СМИ (кэш 5 минут)."""
+    tokens = _query_tokens(query)
+    if not tokens:
+        return []
+    now_ts = time.time()
+    now_dt = datetime.now(timezone.utc)
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futures = [
+            pool.submit(_get_feed_items, name, url, now_ts)
+            for name, url in _MEDIA_FEEDS
+        ]
+        feed_lists = []
+        for fut in futures:
+            try:
+                feed_lists.append(fut.result())
+            except Exception as e:
+                logger.debug("Ошибка чтения RSS-ленты: %s", e)
+
+    min_hits = 2 if len(tokens) >= 4 else 1
+    scored: list[tuple[int, float, dict]] = []
+    seen_urls: set[str] = set()
+    for items in feed_lists:
+        for item in items:
+            href = (item.get("href") or "").strip()
+            if not href or href in seen_urls:
+                continue
+            published_dt = item.get("published_dt")
+            if isinstance(published_dt, datetime) and now_dt - published_dt > _MEDIA_FEED_MAX_AGE:
+                continue
+            title_low = (item.get("title") or "").lower().replace("ё", "е")
+            body_low = (item.get("body") or "").lower().replace("ё", "е")
+            hits = 0
+            score = 0
+            for token in tokens:
+                in_title = token in title_low
+                if in_title or token in body_low:
+                    hits += 1
+                    score += 2 if in_title else 1
+            if hits < min_hits:
+                continue
+            seen_urls.add(href)
+            ts = published_dt.timestamp() if isinstance(published_dt, datetime) else 0.0
+            scored.append((score, ts, item))
+
+    scored.sort(key=lambda x: (-x[0], -x[1]))
+    return [item for _, _, item in scored[:_MEDIA_FEED_MAX_RESULTS]]
+
+
+def _search_gdelt_sync(query: str) -> list[dict]:
+    """GDELT DOC 2.0 API: свежие мировые новости. Best-effort, при 429 — пауза."""
+    global _GDELT_COOLDOWN_UNTIL
+    clean = re.sub(r"\s+", " ", (query or "").replace('"', "").replace("'", "")).strip()
+    if not clean:
+        return []
+    now = time.monotonic()
+    if now < _GDELT_COOLDOWN_UNTIL:
+        return []
+    try:
+        resp = requests.get(
+            "https://api.gdeltproject.org/api/v2/doc/doc",
+            params={
+                "query": f'"{clean[:140]}"',
+                "mode": "artlist",
+                "maxrecords": 6,
+                "format": "json",
+                "timespan": "7d",
+                "sort": "datedesc",
+            },
+            timeout=_GDELT_TIMEOUT,
+            headers={"User-Agent": _UA},
+        )
+    except Exception as e:
+        logger.debug("GDELT недоступен: %s", e)
+        return []
+    if resp.status_code == 429:
+        _GDELT_COOLDOWN_UNTIL = now + _GDELT_COOLDOWN
+        logger.debug("GDELT вернул 429 — пропускаю запросы на %.0f сек", _GDELT_COOLDOWN)
+        return []
+    if resp.status_code != 200:
+        logger.debug("GDELT вернул статус %s", resp.status_code)
+        return []
+    text = (resp.text or "").strip()
+    if not text.startswith("{"):
+        return []
+    try:
+        data = resp.json()
+    except ValueError:
+        return []
+
+    results: list[dict] = []
+    for art in (data.get("articles") or [])[:6]:
+        if not isinstance(art, dict):
+            continue
+        href = str(art.get("url") or "").strip()
+        title = _strip_html_text(str(art.get("title") or ""))
+        if not href or not title or not href.lower().startswith(("http://", "https://")):
+            continue
+        published_dt = None
+        raw_seen = str(art.get("seendate") or "").strip()
+        for fmt in ("%Y%m%dT%H%M%SZ", "%Y%m%dT%H%M%S", "%Y%m%d%H%M%S"):
+            try:
+                published_dt = datetime.strptime(raw_seen, fmt).replace(tzinfo=timezone.utc)
+                break
+            except ValueError:
+                continue
+        domain = str(art.get("domain") or "").strip()
+        results.append({
+            "title": title[:300],
+            "href": href,
+            "body": "",
+            "published_dt": published_dt,
+            "published_at": _format_dt(published_dt) if published_dt else "не указана",
+            "source": domain,
+            "source_url": f"https://{domain}" if domain else "",
+        })
+    return results
+
+
+def _search_factcheck_tools_sync(query: str) -> list[dict]:
+    """Google Fact Check Tools API (если задан GOOGLE_FACTCHECK_API_KEY)."""
+    api_key = (os.getenv("GOOGLE_FACTCHECK_API_KEY") or "").strip()
+    if not api_key:
+        return []
+    clean = re.sub(r"\s+", " ", (query or "").replace('"', "").replace("'", "")).strip()
+    if not clean:
+        return []
+    try:
+        resp = requests.get(
+            "https://factchecktools.googleapis.com/v1alpha1/claims:search",
+            params={"query": clean[:200], "key": api_key, "pageSize": 5},
+            timeout=_NEWS_TIMEOUT,
+            headers={"User-Agent": _UA},
+        )
+    except Exception as e:
+        logger.debug("Google Fact Check API недоступен: %s", e)
+        return []
+    if resp.status_code != 200:
+        logger.debug("Google Fact Check API вернул статус %s", resp.status_code)
+        return []
+    try:
+        data = resp.json()
+    except ValueError:
+        return []
+
+    results: list[dict] = []
+    for claim in (data.get("claims") or [])[:5]:
+        if not isinstance(claim, dict):
+            continue
+        claim_text = _strip_html_text(str(claim.get("text") or ""))
+        for review in (claim.get("claimReview") or [])[:2]:
+            if not isinstance(review, dict):
+                continue
+            href = str(review.get("url") or "").strip()
+            title = _strip_html_text(str(review.get("title") or "")) or claim_text
+            if not href or not href.lower().startswith(("http://", "https://")):
+                continue
+            publisher = review.get("publisher") or {}
+            source_name = str(publisher.get("name") or "").strip() or "Fact Check"
+            site = str(publisher.get("site") or "").strip()
+            rating = _strip_html_text(str(review.get("textualRating") or ""))
+            body_parts = [claim_text] if claim_text else []
+            if rating:
+                body_parts.append(f"Оценка фактчека: {rating}")
+            published_dt = parse_published_datetime(review.get("reviewDate"))
+            results.append({
+                "title": title[:300],
+                "href": href,
+                "body": ". ".join(body_parts)[:800],
+                "published_dt": published_dt,
+                "published_at": _format_dt(published_dt) if published_dt else "не указана",
+                "source": source_name,
+                "source_url": f"https://{site}" if site else "",
+            })
+    return results
+
+
 def _collect_results(
     ddgs_results: list[dict], news_results: list[dict], max_total: int = _MAX_TOTAL_RESULTS,
 ) -> list[dict]:
@@ -586,6 +881,44 @@ def _is_fetchable_url(url: str) -> bool:
 
 _WORD_RE = re.compile(r"[A-Za-z\u0410-\u042f\u0430-\u044f\u0401\u04510-9]{3,}")
 
+_STOPWORDS = {
+    "этот", "этого", "этому", "этой", "этом", "эти", "эта", "это", "этих", "эту",
+    "были", "было", "быть", "будет", "будут", "был", "была", "бывший",
+    "который", "которая", "которое", "которые", "которого", "которой", "которых",
+    "новость", "новости", "сообщил", "сообщила", "сообщили", "сообщает", "заявил",
+    "заявила", "заявили", "стало", "известно", "также", "более", "менее",
+    "после", "перед", "через", "между", "чтобы", "потому", "почему", "когда",
+    "куда", "откуда", "такой", "такая", "такое", "такие", "всех", "всего",
+    "своих", "свой", "свою", "свое", "него", "нее", "них", "нему", "ней", "ним",
+    "того", "тот", "там", "тут", "туда", "сюда", "здесь", "только", "уже",
+    "еще", "очень", "может", "могут", "нужно", "надо", "есть", "нет", "для",
+    "при", "над", "под", "про", "без", "якобы", "будто", "вроде", "словно",
+    "точно", "правда", "ложь", "фейк", "проверка", "проверить", "фактчек",
+    "фактчекинг", "the", "and", "for", "with", "that", "this", "from", "have",
+    "has", "are", "was", "were", "will", "would", "could", "should", "about",
+    "into", "after", "before", "their", "they", "them", "there", "here", "what",
+    "when", "where", "which", "who", "whom", "why", "how", "not", "but", "you",
+    "your", "our", "its", "his", "her", "she", "him", "all", "any", "can",
+    "may", "more", "most", "some", "such", "than", "too", "very", "just",
+    "also", "said", "says", "news", "report", "reported", "according",
+}
+
+
+def _query_tokens(query: str, *, min_len: int = 3, limit: int = 12) -> list[str]:
+    """Ключевые токены запроса (первые 5 букв слова) без стоп-слов."""
+    tokens: list[str] = []
+    seen: set[str] = set()
+    for word in _WORD_RE.findall((query or "").lower().replace("ё", "е")):
+        if len(word) < min_len or word in _STOPWORDS:
+            continue
+        key = word[:5]
+        if key not in seen:
+            seen.add(key)
+            tokens.append(key)
+        if len(tokens) >= limit:
+            break
+    return tokens
+
 
 def _select_relevant_excerpt(text: str, query: str, max_chars: int = _EXCERPT_MAX_CHARS) -> str:
     """Выбирает из текста статьи абзацы, наиболее релевантные запросу."""
@@ -595,15 +928,7 @@ def _select_relevant_excerpt(text: str, query: str, max_chars: int = _EXCERPT_MA
     paragraphs = [p.strip() for p in text.split("\n") if p.strip()]
     if not paragraphs:
         return ""
-    tokens: list[str] = []
-    seen_tokens: set[str] = set()
-    for word in _WORD_RE.findall((query or "").lower().replace("ё", "е")):
-        key = word[:5]
-        if key not in seen_tokens:
-            seen_tokens.add(key)
-            tokens.append(key)
-        if len(tokens) >= 12:
-            break
+    tokens = _query_tokens(query)
     if not tokens:
         return text[:max_chars]
 
@@ -726,6 +1051,12 @@ def _normalize_queries(query) -> list[str]:
     return queries
 
 
+async def _search_news_delayed(clean_q: str, period: str, delay: float) -> list[dict]:
+    if delay > 0:
+        await asyncio.sleep(delay)
+    return await asyncio.to_thread(_search_news_sync, clean_q, period)
+
+
 async def get_web_evidence(
     query: str | list[str],
     period: str = "w",
@@ -737,7 +1068,7 @@ async def get_web_evidence(
         if not queries:
             return None
 
-        tasks = []
+        specs: list[tuple[str, object]] = []
         for idx, clean_q in enumerate(queries):
             if idx == 0:
                 refined_query = (
@@ -745,19 +1076,42 @@ async def get_web_evidence(
                 )
             else:
                 refined_query = clean_q[:160]
-            tasks.append(asyncio.to_thread(_search_ddgs_sync, refined_query, clean_q, period))
-            tasks.append(asyncio.to_thread(_search_news_sync, clean_q, period))
+            specs.append((
+                "ddgs",
+                asyncio.to_thread(_search_ddgs_sync, refined_query, clean_q, period),
+            ))
+        # Новостные RSS ограничиваем первыми двумя запросами и разносим по времени,
+        # чтобы не получать 429 от Google News и таймауты от Bing.
+        for idx, clean_q in enumerate(queries[:_MAX_NEWS_QUERIES]):
+            specs.append((
+                "news",
+                _search_news_delayed(clean_q, period, idx * _NEWS_QUERY_STAGGER),
+            ))
+        specs.append((
+            "media_rss",
+            asyncio.to_thread(_search_media_rss_sync, " ".join(queries)),
+        ))
+        specs.append((
+            "gdelt",
+            asyncio.to_thread(_search_gdelt_sync, queries[0]),
+        ))
+        specs.append((
+            "factcheck_tools",
+            asyncio.to_thread(_search_factcheck_tools_sync, queries[0]),
+        ))
 
-        outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+        outcomes = await asyncio.gather(
+            *(coro for _, coro in specs), return_exceptions=True,
+        )
         ddgs_res: list[dict] = []
         news_res: list[dict] = []
-        for i, outcome in enumerate(outcomes):
+        for (kind, _), outcome in zip(specs, outcomes):
             if isinstance(outcome, Exception):
-                logger.warning("Ошибка поиска в get_web_evidence: %s", outcome)
+                logger.warning("Ошибка поиска (%s) в get_web_evidence: %s", kind, outcome)
                 continue
             if not outcome:
                 continue
-            if i % 2 == 0:
+            if kind == "ddgs":
                 ddgs_res.extend(outcome)
             else:
                 news_res.extend(outcome)
