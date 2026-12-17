@@ -130,6 +130,7 @@ async def test_role_change_notifies_target_and_updates_keyboard():
     kb = sent.kwargs["reply_markup"]
     labels = [btn.text for row in kb.keyboard for btn in row]
     assert "🛠 Админ-панель" not in labels
+    assert "⭐ Запросить PRO" in labels
 
     # Пониженный не может вернуть права через панель/команду.
     q = _query(TARGET_ID, f"adm:role:{TARGET_ID}:admin")
@@ -145,6 +146,66 @@ async def test_role_change_notifies_target_and_updates_keyboard():
     kb = bot.send_message.await_args.kwargs["reply_markup"]
     labels = [btn.text for row in kb.keyboard for btn in row]
     assert "🛠 Админ-панель" in labels
+
+
+@pytest.mark.asyncio
+async def test_pro_role_assignment_and_no_user_management():
+    access.add_user(TARGET_ID, username="target")
+    bot = SimpleNamespace(send_message=AsyncMock())
+    context = SimpleNamespace(bot=bot)
+
+    # Админ выдаёт PRO по заявке — заявка закрывается.
+    assert access.create_pro_request(TARGET_ID)
+    q = _query(ADMIN_ID, f"adm:role:{TARGET_ID}:pro")
+    await ah.admin_callback(SimpleNamespace(callback_query=q), context)
+    assert access.is_pro(TARGET_ID)
+    assert not access.has_pro_request(TARGET_ID)
+    assert not access.is_admin(TARGET_ID)
+    sent = bot.send_message.await_args
+    assert sent.kwargs["chat_id"] == TARGET_ID
+    assert "PRO" in sent.kwargs["text"]
+    labels = [btn.text for row in sent.kwargs["reply_markup"].keyboard for btn in row]
+    assert "🛠 Админ-панель" not in labels
+    assert "⭐ Запросить PRO" not in labels
+
+    # Карточка показывает PRO и безлимит.
+    text, kb = ah._user_card_view(TARGET_ID)
+    assert "PRO" in text and "∞" in text
+    callbacks = [btn.callback_data for row in kb.inline_keyboard for btn in row]
+    assert f"adm:role:{TARGET_ID}:admin" in callbacks
+    assert f"adm:role:{TARGET_ID}:user" in callbacks
+
+    # PRO не может редактировать пользователей, в т.ч. выдать админа себе.
+    q = _query(TARGET_ID, f"adm:role:{TARGET_ID}:admin")
+    await ah.admin_callback(SimpleNamespace(callback_query=q), context)
+    assert not access.is_admin(TARGET_ID)
+    q.edit_message_text.assert_not_awaited()
+    assert q.answer.await_args.kwargs.get("show_alert") is True
+
+    # Отключение PRO уведомляет и убирает безлимит.
+    bot.send_message.reset_mock()
+    q = _query(ADMIN_ID, f"adm:role:{TARGET_ID}:user")
+    await ah.admin_callback(SimpleNamespace(callback_query=q), context)
+    assert not access.is_pro(TARGET_ID)
+    assert "PRO" in bot.send_message.await_args.kwargs["text"]
+    assert usage_limits.get_user_limit(TARGET_ID) == config.DAILY_CREDIT_LIMIT
+
+
+@pytest.mark.asyncio
+async def test_pro_request_reject_callback():
+    access.ensure_user(TARGET_ID, username="target")
+    assert access.create_pro_request(TARGET_ID)
+    bot = SimpleNamespace(send_message=AsyncMock())
+    context = SimpleNamespace(bot=bot)
+
+    q = _query(ADMIN_ID, f"adm:proreject:{TARGET_ID}")
+    await ah.admin_callback(SimpleNamespace(callback_query=q), context)
+
+    assert not access.has_pro_request(TARGET_ID)
+    assert "отклонена" in q.edit_message_text.await_args.args[0].lower()
+    sent = bot.send_message.await_args
+    assert sent.kwargs["chat_id"] == TARGET_ID
+    assert "отклонена" in sent.kwargs["text"].lower()
 
 
 @pytest.mark.asyncio

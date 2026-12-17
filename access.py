@@ -1,8 +1,9 @@
-"""Доступ пользователей к боту: whitelist, роли и статусы в SQLite.
+"""Доступ пользователей к боту: роли, статусы и дневные лимиты в SQLite.
 
-Раньше список авторизованных был захардкожен в config.ALLOWED_USER_IDS.
-Теперь пользователи хранятся в таблице users (access.db), а ID из
-ALLOWED_USER_IDS при первом запуске становятся администраторами.
+Любой новый пользователь автоматически становится обычным (role='user',
+status='active') при первом сообщении боту и получает базовый дневной лимит.
+ID из config.ALLOWED_USER_IDS при первом запуске становятся администраторами.
+Заблокированные, удалённые и навсегда очищенные ID автоматически не возвращаются.
 """
 from __future__ import annotations
 
@@ -15,8 +16,11 @@ from typing import Iterable, Iterator
 from paths import ACCESS_DB
 
 DB_FILE = ACCESS_DB
-ROLES = ("admin", "user")
+ROLES = ("admin", "pro", "user")
 STATUSES = ("active", "blocked", "removed")
+# added_by=0 означает «зарегистрировался сам» (не путать с NULL — это стартовые
+# админы из config.ALLOWED_USER_IDS).
+SELF_REGISTERED = 0
 
 # Живой set активных ID: тот же объект отдаётся в handlers.state.authorized_users,
 # поэтому старые проверки `user_id in authorized_users` работают без изменений
@@ -86,6 +90,21 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
                user_id INTEGER PRIMARY KEY
            )"""
     )
+    # ID, навсегда удалённые через «Удалить навсегда»: не должны автоматически
+    # регистрироваться заново при следующем сообщении боту.
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS denied_users (
+               user_id INTEGER PRIMARY KEY,
+               created_at TEXT NOT NULL
+           )"""
+    )
+    # Ожидающие рассмотрения заявки на подписку PRO (по одной на пользователя).
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS pro_requests (
+               user_id INTEGER PRIMARY KEY,
+               created_at TEXT NOT NULL
+           )"""
+    )
 
 
 def init(allowed_user_ids: Iterable[int]) -> set[int]:
@@ -138,6 +157,7 @@ def init(allowed_user_ids: Iterable[int]) -> set[int]:
                         conn.execute(
                             f"DELETE FROM {table} WHERE user_id = ?", (uid,)
                         )
+            conn.execute("DELETE FROM pro_requests WHERE user_id = ?", (uid,))
             conn.execute("DELETE FROM bootstrap_seen WHERE user_id = ?", (uid,))
         for uid in ids:
             if uid in seen:
@@ -147,6 +167,7 @@ def init(allowed_user_ids: Iterable[int]) -> set[int]:
             conn.execute(
                 "INSERT OR IGNORE INTO bootstrap_seen (user_id) VALUES (?)", (uid,)
             )
+            conn.execute("DELETE FROM denied_users WHERE user_id = ?", (uid,))
             conn.execute(
                 "INSERT INTO users (user_id, role, status, created_at, added_by) "
                 "VALUES (?, 'admin', 'active', ?, NULL) "
@@ -187,14 +208,128 @@ def is_admin(user_id: int) -> bool:
     return bool(user and user.status == "active" and user.role == "admin")
 
 
+def is_pro(user_id: int) -> bool:
+    user = get_user(user_id)
+    return bool(user and user.status == "active" and user.role == "pro")
+
+
+def has_unlimited_access(user_id: int) -> bool:
+    """Безлимитный доступ ко всем функциям бота: активный PRO или админ."""
+    user = get_user(user_id)
+    return bool(
+        user and user.status == "active" and user.role in ("admin", "pro")
+    )
+
+
 def is_blocked(user_id: int) -> bool:
     user = get_user(user_id)
     return bool(user and user.status == "blocked")
 
 
+def create_pro_request(user_id: int) -> bool:
+    """Создаёт заявку на PRO. False — заявка уже отправлена и ждёт ответа."""
+    with _db() as conn:
+        _ensure_schema(conn)
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO pro_requests (user_id, created_at) VALUES (?, ?)",
+            (int(user_id), _now_iso()),
+        )
+        return cur.rowcount > 0
+
+
+def has_pro_request(user_id: int) -> bool:
+    with _db() as conn:
+        _ensure_schema(conn)
+        row = conn.execute(
+            "SELECT 1 FROM pro_requests WHERE user_id = ?", (int(user_id),)
+        ).fetchone()
+    return row is not None
+
+
+def delete_pro_request(user_id: int) -> bool:
+    with _db() as conn:
+        _ensure_schema(conn)
+        cur = conn.execute(
+            "DELETE FROM pro_requests WHERE user_id = ?", (int(user_id),)
+        )
+        return cur.rowcount > 0
+
+
+def count_pro_requests() -> int:
+    with _db() as conn:
+        _ensure_schema(conn)
+        row = conn.execute("SELECT COUNT(*) AS cnt FROM pro_requests").fetchone()
+    return int(row["cnt"]) if row else 0
+
+
+def ensure_user(user_id: int, *, username: str | None = None,
+                first_name: str | None = None) -> User | None:
+    """Регистрирует любого нового пользователя как обычного (роль user, active).
+
+    Существующие записи не меняет: заблокированные/удалённые/пониженные остаются
+    как есть. Навсегда удалённые (denied_users) не регистрируются повторно.
+    Возвращает User либо None, если ID в чёрном списке.
+    """
+    uid = int(user_id)
+    with _db() as conn:
+        _ensure_schema(conn)
+        row = conn.execute(
+            "SELECT * FROM users WHERE user_id = ?", (uid,)
+        ).fetchone()
+        if row is None:
+            denied = conn.execute(
+                "SELECT 1 FROM denied_users WHERE user_id = ?", (uid,)
+            ).fetchone()
+            if denied:
+                user = None
+            else:
+                conn.execute(
+                    "INSERT OR IGNORE INTO users "
+                    "(user_id, username, first_name, role, status, added_by, created_at) "
+                    "VALUES (?, ?, ?, 'user', 'active', ?, ?)",
+                    (uid, username, first_name, SELF_REGISTERED, _now_iso()),
+                )
+                row = conn.execute(
+                    "SELECT * FROM users WHERE user_id = ?", (uid,)
+                ).fetchone()
+                user = _row_to_user(row) if row else None
+        else:
+            # Обновляем имя/username, если появились или изменились.
+            if ((username and row["username"] != username)
+                    or (first_name and row["first_name"] != first_name)):
+                conn.execute(
+                    "UPDATE users SET username = COALESCE(?, username), "
+                    "first_name = COALESCE(?, first_name) WHERE user_id = ?",
+                    (username, first_name, uid),
+                )
+                row = conn.execute(
+                    "SELECT * FROM users WHERE user_id = ?", (uid,)
+                ).fetchone()
+            user = _row_to_user(row)
+    if user is None:
+        _active_ids.discard(uid)
+        return None
+    if user.status == "active":
+        _active_ids.add(uid)
+    else:
+        _active_ids.discard(uid)
+    return user
+
+
 def auth_denied_text(user_id: int) -> str:
     from config import AUTH_QUESTION
 
+    user = get_user(user_id)
+    if user and user.status == "blocked":
+        return (
+            "🚫 Ваш доступ к боту заблокирован. Обратитесь к администратору.\n"
+            f"Ваш ID: {user_id}"
+        )
+    if user and user.status == "removed":
+        return (
+            "🚫 Ваш доступ к боту отозван. Обратитесь к администратору.\n"
+            f"Ваш ID: {user_id}"
+        )
     return f"{AUTH_QUESTION}\nВаш ID: {user_id}"
 
 
@@ -202,7 +337,10 @@ def list_users(include_removed: bool = False) -> list[User]:
     query = "SELECT * FROM users"
     if not include_removed:
         query += " WHERE status != 'removed'"
-    query += " ORDER BY CASE role WHEN 'admin' THEN 0 ELSE 1 END, user_id"
+    query += (
+        " ORDER BY CASE role WHEN 'admin' THEN 0 WHEN 'pro' THEN 1 ELSE 2 END, "
+        "user_id"
+    )
     with _db() as conn:
         _ensure_schema(conn)
         rows = conn.execute(query).fetchall()
@@ -210,12 +348,15 @@ def list_users(include_removed: bool = False) -> list[User]:
 
 
 def add_user(user_id: int, *, role: str = "user", username: str | None = None,
-             first_name: str | None = None, added_by: int | None = None,
+             first_name: str | None = None,
+             added_by: int | None = SELF_REGISTERED,
              daily_limit: int | None = None) -> None:
     if role not in ROLES:
         raise ValueError(f"Unknown role: {role}")
     with _db() as conn:
         _ensure_schema(conn)
+        conn.execute("DELETE FROM denied_users WHERE user_id = ?", (int(user_id),))
+        conn.execute("DELETE FROM pro_requests WHERE user_id = ?", (int(user_id),))
         conn.execute(
             """INSERT INTO users
                    (user_id, username, first_name, role, status, daily_limit, added_by, created_at)
@@ -239,11 +380,13 @@ def remove_user(user_id: int) -> bool:
             (int(user_id),),
         )
         changed = cur.rowcount > 0
+        conn.execute("DELETE FROM pro_requests WHERE user_id = ?", (int(user_id),))
     _active_ids.discard(int(user_id))
     return changed
 
 
-def set_blocked(user_id: int, blocked: bool, *, added_by: int | None = None) -> None:
+def set_blocked(user_id: int, blocked: bool, *,
+                added_by: int | None = SELF_REGISTERED) -> None:
     uid = int(user_id)
     now = _now_iso()
     with _db() as conn:
@@ -255,7 +398,9 @@ def set_blocked(user_id: int, blocked: bool, *, added_by: int | None = None) -> 
                 (uid, added_by, now),
             )
             conn.execute("UPDATE users SET status = 'blocked' WHERE user_id = ?", (uid,))
+            conn.execute("DELETE FROM pro_requests WHERE user_id = ?", (uid,))
         else:
+            conn.execute("DELETE FROM denied_users WHERE user_id = ?", (uid,))
             conn.execute(
                 "INSERT OR IGNORE INTO users (user_id, role, status, added_by, created_at) "
                 "VALUES (?, 'user', 'active', ?, ?)",
@@ -277,6 +422,10 @@ def set_role(user_id: int, role: str) -> bool:
             "UPDATE users SET role = ? WHERE user_id = ?", (role, int(user_id))
         )
         changed = cur.rowcount > 0
+        if changed:
+            conn.execute(
+                "DELETE FROM pro_requests WHERE user_id = ?", (int(user_id),)
+            )
     return changed
 
 
@@ -294,11 +443,21 @@ def set_daily_limit(user_id: int, limit: int | None) -> bool:
 
 
 def delete_user(user_id: int) -> bool:
-    """Полностью удаляет запись пользователя из access.db."""
+    """Полностью удаляет запись пользователя из access.db.
+
+    ID попадает в denied_users, чтобы автоматическая регистрация не создала
+    его заново при следующем сообщении боту.
+    """
     uid = int(user_id)
     with _db() as conn:
         _ensure_schema(conn)
         cur = conn.execute("DELETE FROM users WHERE user_id = ?", (uid,))
         changed = cur.rowcount > 0
+        conn.execute("DELETE FROM pro_requests WHERE user_id = ?", (uid,))
+        if changed:
+            conn.execute(
+                "INSERT OR REPLACE INTO denied_users (user_id, created_at) VALUES (?, ?)",
+                (uid, _now_iso()),
+            )
     _active_ids.discard(uid)
     return changed

@@ -18,6 +18,15 @@ def test_help_contains_commands_and_triggers():
     assert "голосов" in text.lower()
 
 
+def test_help_pro_section():
+    plain = build_help_text()
+    assert "/pro" in plain
+    pro = build_help_text(is_pro=True)
+    assert "Подписка PRO" in pro and "безлимит" in pro.lower()
+    admin = build_help_text(is_admin=True, is_pro=True)
+    assert "pro" in admin
+
+
 @pytest.mark.asyncio
 async def test_help_command_replies_html():
     message = SimpleNamespace(message_thread_id=None, reply_text=AsyncMock())

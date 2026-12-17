@@ -19,6 +19,79 @@ def test_bootstrap_admins_from_allowed_ids():
     assert not access.is_authorized(USER_ID)
 
 
+def test_ensure_user_self_registers_regular_with_base_limit():
+    active = access.init(config.ALLOWED_USER_IDS)
+    assert not access.is_authorized(USER_ID)
+
+    user = access.ensure_user(USER_ID, username="vasya", first_name="Вася")
+    assert user is not None
+    assert user.role == "user"
+    assert user.status == "active"
+    assert user.added_by == access.SELF_REGISTERED
+    assert access.is_authorized(USER_ID)
+    assert not access.is_admin(USER_ID)
+    assert USER_ID in active
+    assert usage_limits.get_user_limit(USER_ID) == config.DAILY_CREDIT_LIMIT
+
+    # Повторный вызов не меняет роль, но обновляет имя.
+    access.set_role(USER_ID, "admin")
+    updated = access.ensure_user(USER_ID, username="vasya2", first_name="Вася")
+    assert updated.role == "admin"
+    assert updated.username == "vasya2"
+
+
+def test_ensure_user_respects_blocked_removed_and_purged():
+    active = access.init(config.ALLOWED_USER_IDS)
+    access.ensure_user(USER_ID)
+    assert access.is_authorized(USER_ID)
+
+    access.set_blocked(USER_ID, True)
+    blocked = access.ensure_user(USER_ID, username="x")
+    assert blocked.status == "blocked"
+    assert not access.is_authorized(USER_ID)
+    assert USER_ID not in active
+
+    access.set_blocked(USER_ID, False)
+    access.remove_user(USER_ID)
+    removed = access.ensure_user(USER_ID, username="x")
+    assert removed.status == "removed"
+    assert not access.is_authorized(USER_ID)
+    assert USER_ID not in active
+
+    access.delete_user(USER_ID)
+    assert access.ensure_user(USER_ID, username="x") is None
+    assert access.get_user(USER_ID) is None
+    assert USER_ID not in active
+
+    # Админ может вернуть доступ вручную.
+    access.add_user(USER_ID, added_by=ADMIN_ID)
+    assert access.is_authorized(USER_ID)
+
+
+def test_register_visitor_auto_registers_and_ignores_bots():
+    from types import SimpleNamespace
+    import asyncio
+    import main
+
+    update = SimpleNamespace(
+        effective_user=SimpleNamespace(
+            id=USER_ID, username="newbie", first_name="Новичок", is_bot=False
+        )
+    )
+    asyncio.run(main.register_visitor(update, SimpleNamespace()))
+    user = access.get_user(USER_ID)
+    assert user and user.role == "user" and user.status == "active"
+    assert access.is_authorized(USER_ID)
+
+    bot_id = USER_ID + 1
+    asyncio.run(main.register_visitor(SimpleNamespace(
+        effective_user=SimpleNamespace(
+            id=bot_id, username="bot", first_name="Bot", is_bot=True
+        )
+    ), SimpleNamespace()))
+    assert access.get_user(bot_id) is None
+
+
 def test_add_block_unblock_remove_updates_active_set():
     active = access.init(config.ALLOWED_USER_IDS)
 
@@ -67,6 +140,19 @@ def test_delete_user_hard_removes_access():
     assert USER_ID not in access.init(config.ALLOWED_USER_IDS)
 
 
+@pytest.mark.asyncio
+async def test_begin_denies_removed_and_unregistered(monkeypatch):
+    monkeypatch.setattr(config, "REQUEST_COOLDOWN_SECONDS", 0.0)
+    with pytest.raises(usage_limits.UsageDenied):
+        await usage_limits.begin(USER_ID + 77, "chat")
+
+    access.ensure_user(USER_ID)
+    access.remove_user(USER_ID)
+    with pytest.raises(usage_limits.UsageDenied) as exc:
+        await usage_limits.begin(USER_ID, "chat")
+    assert "отозван" in str(exc.value).lower()
+
+
 def test_demoted_config_admin_stays_user_after_restart():
     access.init([1001, 1002])
     assert access.is_admin(1002)
@@ -103,6 +189,90 @@ def test_config_admin_removed_from_config_then_readded_gets_bootstrap_again():
     # Если ID убрали из конфига и позже вернули — он снова стартовый админ.
     access.init([1001, 1002])
     assert access.is_admin(1002)
+
+
+def test_pro_role_is_unlimited_but_not_admin():
+    access.add_user(USER_ID, role="pro")
+    assert access.is_pro(USER_ID)
+    assert access.has_unlimited_access(USER_ID)
+    assert not access.is_admin(USER_ID)
+    assert usage_limits.get_user_limit(USER_ID) is None
+
+    # Рестарт не должен менять роль PRO.
+    active = access.init(config.ALLOWED_USER_IDS)
+    assert access.is_pro(USER_ID)
+    assert USER_ID in active
+
+    access.set_role(USER_ID, "user")
+    assert not access.is_pro(USER_ID)
+    assert usage_limits.get_user_limit(USER_ID) == config.DAILY_CREDIT_LIMIT
+
+
+@pytest.mark.asyncio
+async def test_pro_ignores_daily_limit_and_global_fuse(monkeypatch):
+    monkeypatch.setattr(config, "REQUEST_COOLDOWN_SECONDS", 0.0)
+    monkeypatch.setattr(config, "GLOBAL_DAILY_CREDIT_LIMIT", 1)
+    access.add_user(USER_ID, role="pro")
+    access.set_daily_limit(USER_ID, 0)
+
+    ticket = await usage_limits.begin(USER_ID, "full_analysis")
+    await ticket.commit()
+    assert usage_limits.get_user_used(USER_ID)[0] == config.CREDIT_COSTS["full_analysis"]
+
+
+@pytest.mark.asyncio
+async def test_user_status_text_shows_remaining_for_user_and_unlimited_for_pro(monkeypatch):
+    from handlers import admin_handlers as ah
+
+    monkeypatch.setattr(config, "REQUEST_COOLDOWN_SECONDS", 0.0)
+    access.ensure_user(USER_ID)
+    text = ah._user_status_text(USER_ID)
+    assert "Пользователь" in text and "Активен" in text
+    assert "Кредит — это внутренний балл бота" in text
+    assert f"Лимит на сегодня: {config.DAILY_CREDIT_LIMIT} кредитов" in text
+    assert f"Осталось: <b>{config.DAILY_CREDIT_LIMIT}</b> кредитов" in text
+    assert "0 кредитов на 0 запросов" in text
+    assert " кр." not in text and " зап." not in text
+    assert "/pro" in text and "Обычный чат" in text
+
+    access.set_daily_limit(USER_ID, 10)
+    ticket = await usage_limits.begin(USER_ID, "inspector")
+    await ticket.commit()
+    text = ah._user_status_text(USER_ID)
+    assert "Лимит на сегодня: 10 кредитов" in text
+    assert "Вы потратили сегодня: 3 кредита на 1 запрос" in text
+    assert "Осталось: <b>7</b> кредитов" in text
+
+    access.set_role(USER_ID, "pro")
+    pro_text = ah._user_status_text(USER_ID)
+    assert "PRO" in pro_text and "без ограничений" in pro_text.lower()
+    assert "Осталось:" not in pro_text
+
+    admin_text = ah._user_status_text(ADMIN_ID)
+    assert "Администратор" in admin_text and "без ограничений" in admin_text.lower()
+
+    assert ah._user_status_text(USER_ID + 999) is None
+
+
+@pytest.mark.asyncio
+async def test_status_command_replies_and_denies_blocked():
+    from handlers import admin_handlers as ah
+
+    access.ensure_user(USER_ID)
+    message = SimpleNamespace(reply_text=AsyncMock())
+    update = SimpleNamespace(
+        effective_user=SimpleNamespace(id=USER_ID),
+        effective_message=message,
+    )
+    await ah.limit_command(update, SimpleNamespace())
+    kwargs = message.reply_text.await_args.kwargs
+    assert kwargs["parse_mode"] == "HTML"
+    assert "Ваш статус" in message.reply_text.await_args.args[0]
+
+    access.set_blocked(USER_ID, True)
+    message.reply_text.reset_mock()
+    await ah.limit_command(update, SimpleNamespace())
+    assert "заблокирован" in message.reply_text.await_args.args[0].lower()
 
 
 def test_role_and_daily_limit_override():

@@ -47,7 +47,9 @@ async def _notify_user(context, uid: int, text: str, *, is_admin: bool | None = 
             kwargs["reply_markup"] = ReplyKeyboardRemove()
         elif is_admin is not None:
             from handlers.base import get_main_keyboard
-            kwargs["reply_markup"] = get_main_keyboard(is_admin=is_admin)
+            kwargs["reply_markup"] = get_main_keyboard(
+                is_admin=is_admin, is_pro=access.is_pro(uid)
+            )
     except Exception:
         pass
     try:
@@ -55,6 +57,47 @@ async def _notify_user(context, uid: int, text: str, *, is_admin: bool | None = 
     except Exception:
         # Пользователь мог заблокировать бота — это не должно ломать действие.
         pass
+
+
+_ROLE_ICONS = {"admin": "👑", "pro": "⭐", "user": "👤"}
+_ROLE_GENITIVE = {"admin": "администратора", "pro": "PRO", "user": "пользователя"}
+
+
+def _role_icon(role: str) -> str:
+    return _ROLE_ICONS.get(role, "👤")
+
+
+def _parse_role_tokens(tokens: list[str]) -> str:
+    """Роль из второго слова команды/ввода; по умолчанию — обычный пользователь."""
+    if len(tokens) > 1 and tokens[1].lower() in access.ROLES:
+        return tokens[1].lower()
+    return "user"
+
+
+async def _notify_role_change(context, uid: int, role: str,
+                              previous: access.User | None = None) -> None:
+    if role == "admin":
+        await _notify_user(
+            context, uid, "👑 Вам выданы права администратора.", is_admin=True
+        )
+    elif role == "pro":
+        await _notify_user(
+            context, uid,
+            "⭐ Вам выдана подписка PRO: безлимитный доступ ко всем функциям бота.",
+            is_admin=False,
+        )
+    elif previous is not None and previous.role == "admin":
+        await _notify_user(
+            context, uid, "ℹ️ Права администратора сняты.", is_admin=False
+        )
+    elif previous is not None and previous.role == "pro":
+        await _notify_user(
+            context, uid, "ℹ️ Подписка PRO отключена.", is_admin=False
+        )
+    else:
+        await _notify_user(
+            context, uid, "✅ Вам открыт доступ к боту.", is_admin=False
+        )
 
 
 async def _resolve_user(context: ContextTypes.DEFAULT_TYPE, token: str):
@@ -92,7 +135,7 @@ def _fmt_user_line(user: access.User) -> str:
         name = "@" + user.username
     else:
         name = user.first_name or "—"
-    icon = "👑" if user.role == "admin" else "👤"
+    icon = _role_icon(user.role)
     status = {"active": "", "blocked": " 🚫", "removed": " ❌"}.get(user.status, " " + user.status)
     return (
         f"{icon} <code>{user.user_id}</code> {html.escape(name)} — "
@@ -127,16 +170,15 @@ async def admin_add_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     args = context.args or []
     if not args:
         await update.effective_message.reply_text(
-            "Использование: <code>/add &lt;user_id|@username&gt; [admin]</code>",
+            "Использование: <code>/add &lt;user_id|@username&gt; [admin|pro]</code>",
             parse_mode="HTML",
         )
         return
-    role = "admin" if len(args) > 1 and args[1].lower() == "admin" else "user"
+    role = _parse_role_tokens(args)
     uid, username, first_name = await _resolve_user(context, args[0])
     if uid is None:
         await update.effective_message.reply_text(
-            "Не удалось найти пользователя. Укажите числовой ID: его можно узнать, "
-            "если человек напишет /start боту."
+            "Не удалось найти пользователя. Укажите числовой ID или @username."
         )
         return
     if uid == update.effective_user.id and role != "admin":
@@ -146,13 +188,8 @@ async def admin_add_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         uid, role=role, username=username, first_name=first_name,
         added_by=update.effective_user.id,
     )
-    if role == "admin":
-        await _notify_user(
-            context, uid, "👑 Вам выданы права администратора.", is_admin=True
-        )
-    else:
-        await _notify_user(context, uid, "✅ Вам открыт доступ к боту.", is_admin=False)
-    label = "администратора" if role == "admin" else "пользователя"
+    await _notify_role_change(context, uid, role)
+    label = _ROLE_GENITIVE.get(role, role)
     await update.effective_message.reply_text(
         f"✅ <code>{uid}</code> добавлен(а) как {label}.", parse_mode="HTML"
     )
@@ -246,7 +283,7 @@ async def admin_role_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
     args = context.args or []
     if len(args) < 2 or args[1].lower() not in access.ROLES:
         await update.effective_message.reply_text(
-            "Использование: /role <user_id|@username> <admin|user>"
+            "Использование: /role <user_id|@username> <admin|pro|user>"
         )
         return
     uid, _, _ = await _resolve_user(context, args[0])
@@ -267,14 +304,7 @@ async def admin_role_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
         )
         return
     if previous is None or previous.role != role:
-        if role == "admin":
-            await _notify_user(
-                context, uid, "👑 Вам выданы права администратора.", is_admin=True
-            )
-        else:
-            await _notify_user(
-                context, uid, "ℹ️ Права администратора сняты.", is_admin=False
-            )
+        await _notify_role_change(context, uid, role, previous)
     await update.effective_message.reply_text(
         f"✅ Роль <code>{uid}</code>: <b>{role}</b>.", parse_mode="HTML"
     )
@@ -343,8 +373,142 @@ async def admin_stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE
     await update.effective_message.reply_text(_trim("\n".join(lines)), parse_mode="HTML")
 
 
+def _plural_ru(n: int, one: str, few: str, many: str) -> str:
+    n = abs(int(n))
+    if n % 10 == 1 and n % 100 != 11:
+        return one
+    if 2 <= n % 10 <= 4 and not (12 <= n % 100 <= 14):
+        return few
+    return many
+
+
+def _credits_word(n: int) -> str:
+    return _plural_ru(n, "кредит", "кредита", "кредитов")
+
+
+def _requests_word(n: int) -> str:
+    return _plural_ru(n, "запрос", "запроса", "запросов")
+
+
+def _minutes_word(n: int) -> str:
+    return _plural_ru(n, "минуту", "минуты", "минут")
+
+
+def _user_status_text(uid: int) -> str | None:
+    """Текст личной карточки пользователя: роль, статус, лимит и остаток."""
+    account = access.get_user(uid)
+    if not account or account.status != "active":
+        return None
+    used, reqs = usage_limits.get_user_used(uid)
+    role_text = {
+        "admin": "👑 Администратор",
+        "pro": "⭐ PRO",
+        "user": "👤 Пользователь",
+    }.get(account.role, account.role)
+    status_text = {
+        "active": "✅ Активен",
+        "blocked": "🚫 Заблокирован",
+        "removed": "❌ Удалён из доступа",
+    }.get(account.status, account.status)
+    lines = [
+        "👤 <b>Ваш статус</b>",
+        "",
+        f"ID: <code>{uid}</code>",
+        f"Роль: {role_text}",
+        f"Статус: {status_text}",
+        "",
+    ]
+    if account.role in ("admin", "pro"):
+        if account.role == "pro":
+            lines.append(
+                "⭐ <b>Подписка PRO активна</b> — можно пользоваться всеми "
+                "функциями бота без ограничений."
+            )
+        else:
+            lines.append(
+                "👑 <b>Администратор</b> — можно пользоваться всеми функциями "
+                "бота без ограничений."
+            )
+        lines.append(
+            f"Сегодня вы потратили: {used} {_credits_word(used)} "
+            f"на {reqs} {_requests_word(reqs)} к ИИ."
+        )
+        return "\n".join(lines)
+
+    limit = usage_limits.get_user_limit(uid)
+    if limit is None:
+        limit = config.DAILY_CREDIT_LIMIT
+    remaining = max(0, limit - used)
+    costs = config.CREDIT_COSTS
+    chat_cost = max(1, int(costs.get("chat", 1)))
+    insp_cost = max(1, int(costs.get("inspector", 3)))
+    nutr_cost = max(1, int(costs.get("nutrition", 3)))
+    full_cost = max(1, int(costs.get("full_analysis", 5)))
+    trainer_cost = max(1, int(costs.get("trainer", 1)))
+    voice_cost = max(1, int(costs.get("voice", 1)))
+
+    lines.append("ℹ️ <b>Что такое кредиты и запросы</b>")
+    lines.append(
+        "Кредит — это внутренний балл бота: каждый ответ ИИ списывает "
+        "несколько кредитов. Запрос — это одно ваше сообщение боту, на которое "
+        "отвечает ИИ."
+    )
+    lines.append("")
+    lines.append("💳 <b>Ваш дневной лимит</b>")
+    lines.append(f"Лимит на сегодня: {limit} {_credits_word(limit)}")
+    lines.append(
+        f"Вы потратили сегодня: {used} {_credits_word(used)} "
+        f"на {reqs} {_requests_word(reqs)}"
+    )
+    lines.append(f"Осталось: <b>{remaining}</b> {_credits_word(remaining)}")
+    lines.append("Лимит обновится в 00:00")
+    lines.append("")
+    if remaining > 0:
+        chat_n = remaining // chat_cost
+        insp_n = remaining // insp_cost
+        nutr_n = remaining // nutr_cost
+        full_n = remaining // full_cost
+        trainer_n = remaining // trainer_cost
+        voice_n = remaining // voice_cost
+        lines.append(
+            f"На что хватит оставшихся {remaining} {_credits_word(remaining)}:"
+        )
+        lines.append(
+            f"• 💬 Обычный чат — {chat_cost} {_credits_word(chat_cost)} за запрос "
+            f"→ ещё ~{chat_n} {_requests_word(chat_n)}"
+        )
+        lines.append(
+            f"• 🔎 Инспектор/фактчек — {insp_cost} {_credits_word(insp_cost)} "
+            f"за запрос → ещё ~{insp_n} {_requests_word(insp_n)}"
+        )
+        lines.append(
+            f"• 🥗 Анализ еды — {nutr_cost} {_credits_word(nutr_cost)} за запрос "
+            f"→ ещё ~{nutr_n} {_requests_word(nutr_n)}"
+        )
+        lines.append(
+            f"• 📊 Полный анализ — {full_cost} {_credits_word(full_cost)} "
+            f"за запрос → ещё ~{full_n} {_requests_word(full_n)}"
+        )
+        lines.append(
+            f"• 🏋️ Тренировки/тренер — {trainer_cost} "
+            f"{_credits_word(trainer_cost)} за запрос → ещё ~{trainer_n} "
+            f"{_requests_word(trainer_n)}"
+        )
+        lines.append(
+            f"• 🎤 Голос/аудио — {voice_cost} {_credits_word(voice_cost)} "
+            f"за минуту → ещё ~{voice_n} {_minutes_word(voice_n)}"
+        )
+    else:
+        lines.append(
+            "Кредиты на сегодня закончились. Новые появятся после 00:00."
+        )
+    lines.append("")
+    lines.append("Хотите безлимит? Отправьте /pro или нажмите «⭐ Запросить PRO».")
+    return "\n".join(lines)
+
+
 async def limit_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Показывает пользователю остаток дневного лимита."""
+    """Показывает пользователю статус, лимит и остаток кредитов (/limit, /status)."""
     user = update.effective_user
     message = update.effective_message
     if not user or not message:
@@ -353,22 +517,11 @@ async def limit_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if access.is_blocked(uid):
         await message.reply_text("🚫 Ваш доступ к боту заблокирован. Обратитесь к администратору.")
         return
-    if not access.is_authorized(uid):
+    text = _user_status_text(uid)
+    if text is None:
         await message.reply_text(access.auth_denied_text(uid))
         return
-    used, reqs = usage_limits.get_user_used(uid)
-    limit = usage_limits.get_user_limit(uid)
-    if limit is None:
-        await message.reply_text(
-            f"👑 У вас безлимитный доступ (администратор).\n"
-            f"Сегодня использовано: {used} кр. ({reqs} зап.)."
-        )
-        return
-    remaining = max(0, limit - used)
-    await message.reply_text(
-        f"📊 Дневной лимит: использовано {used} из {limit} кр. ({reqs} зап.).\n"
-        f"Осталось: {remaining} кр. Сброс — в 00:00."
-    )
+    await message.reply_text(text, parse_mode="HTML")
 
 
 # ─── Админ-панель с инлайн-кнопками ──────────────────────────────────────────
@@ -407,12 +560,13 @@ def _panel_home_view() -> tuple[str, InlineKeyboardMarkup]:
     credits, requests = usage_limits.get_today_totals()
     users = access.list_users(include_removed=True)
     admins = sum(1 for u in users if u.role == "admin" and u.status == "active")
+    pro = sum(1 for u in users if u.role == "pro" and u.status == "active")
     active = sum(1 for u in users if u.status == "active")
     text = (
         "🛠 <b>Админ-панель</b>\n\n"
         f"Сегодня: <b>{credits}</b> / {config.GLOBAL_DAILY_CREDIT_LIMIT} кр., "
         f"{requests} запросов.\n"
-        f"Активных пользователей: {active}, админов: {admins}.\n"
+        f"Активных пользователей: {active}, PRO: {pro}, админов: {admins}.\n"
         f"Лимит по умолчанию: {config.DAILY_CREDIT_LIMIT} кр./день."
     )
     keyboard = InlineKeyboardMarkup([
@@ -435,7 +589,7 @@ def _users_view(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
         used, _ = usage_limits.get_user_used(u.user_id)
         limit = usage_limits.get_user_limit(u.user_id)
         lim = "∞" if limit is None else str(limit)
-        icon = "👑" if u.role == "admin" else "👤"
+        icon = _role_icon(u.role)
         if u.status == "blocked":
             icon += "🚫"
         elif u.status == "removed":
@@ -465,13 +619,19 @@ def _user_card_view(uid: int) -> tuple[str, InlineKeyboardMarkup]:
         return text, kb
     used, reqs = usage_limits.get_user_used(uid)
     limit = usage_limits.get_user_limit(uid)
-    if limit is None:
+    if user.role == "admin":
         limit_text = "∞ (администратор)"
+    elif user.role == "pro":
+        limit_text = "∞ (PRO)"
     elif user.daily_limit is not None:
         limit_text = f"{limit} кр./день (личный)"
     else:
         limit_text = f"{limit} кр./день (по умолчанию)"
-    role_text = "👑 Администратор" if user.role == "admin" else "👤 Пользователь"
+    role_text = {
+        "admin": "👑 Администратор",
+        "pro": "⭐ PRO",
+        "user": "👤 Пользователь",
+    }.get(user.role, user.role)
     status_text = {
         "active": "✅ Активен",
         "blocked": "🚫 Заблокирован",
@@ -491,11 +651,27 @@ def _user_card_view(uid: int) -> tuple[str, InlineKeyboardMarkup]:
 
     rows = []
     if user.role == "admin":
-        rows.append([InlineKeyboardButton("👤 Сделать пользователем",
-                                          callback_data=f"adm:role:{uid}:user")])
+        role_row = [
+            InlineKeyboardButton("👤 Сделать пользователем",
+                                 callback_data=f"adm:role:{uid}:user"),
+            InlineKeyboardButton("⭐ Сделать PRO",
+                                 callback_data=f"adm:role:{uid}:pro"),
+        ]
+    elif user.role == "pro":
+        role_row = [
+            InlineKeyboardButton("👤 Сделать пользователем",
+                                 callback_data=f"adm:role:{uid}:user"),
+            InlineKeyboardButton("👑 Сделать админом",
+                                 callback_data=f"adm:role:{uid}:admin"),
+        ]
     else:
-        rows.append([InlineKeyboardButton("👑 Сделать админом",
-                                          callback_data=f"adm:role:{uid}:admin")])
+        role_row = [
+            InlineKeyboardButton("⭐ Сделать PRO",
+                                 callback_data=f"adm:role:{uid}:pro"),
+            InlineKeyboardButton("👑 Сделать админом",
+                                 callback_data=f"adm:role:{uid}:admin"),
+        ]
+    rows.append(role_row)
     row2 = [InlineKeyboardButton("✏️ Лимит", callback_data=f"adm:limit:{uid}")]
     if user.status == "blocked":
         row2.append(InlineKeyboardButton("✅ Разблокировать",
@@ -551,9 +727,11 @@ def _stats_view() -> tuple[str, InlineKeyboardMarkup]:
 def _add_prompt_view() -> tuple[str, InlineKeyboardMarkup]:
     text = (
         "➕ <b>Добавить пользователя</b>\n\n"
-        "Отправьте числовой ID или @username.\n"
-        "Чтобы сразу выдать права администратора: <code>ID admin</code>.\n"
-        "ID можно узнать, если человек напишет боту /start."
+        "Новые пользователи появляются в списке автоматически после первого "
+        "сообщения боту (обычный пользователь с базовым лимитом).\n"
+        "Здесь можно заранее открыть доступ или выдать роль: отправьте числовой "
+        "ID или @username, а для роли — <code>ID admin</code> или "
+        "<code>ID pro</code>."
     )
     kb = InlineKeyboardMarkup([[
         InlineKeyboardButton("⬅️ Назад", callback_data="adm:home"),
@@ -667,18 +845,9 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             uid, role = int(parts[2]), parts[3]
             previous = access.get_user(uid)
             if role in access.ROLES:
-                access.set_role(uid, role)
-                if previous is None or previous.role != role:
-                    if role == "admin":
-                        await _notify_user(
-                            context, uid, "👑 Вам выданы права администратора.",
-                            is_admin=True,
-                        )
-                    else:
-                        await _notify_user(
-                            context, uid, "ℹ️ Права администратора сняты.",
-                            is_admin=False,
-                        )
+                changed = access.set_role(uid, role)
+                if changed and (previous is None or previous.role != role):
+                    await _notify_role_change(context, uid, role, previous)
             text, kb = _user_card_view(uid)
             await _safe_edit(query, text, kb)
         elif action == "block":
@@ -699,6 +868,14 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             text, kb = _user_card_view(uid)
             await _safe_edit(query, text, kb)
+        elif action == "proreject":
+            uid = int(parts[2])
+            access.delete_pro_request(uid)
+            await _notify_user(context, uid, "ℹ️ Заявка на подписку PRO отклонена.")
+            await _safe_edit(
+                query,
+                f"❌ Заявка <code>{uid}</code> на подписку PRO отклонена.",
+            )
         elif action == "remove":
             uid = int(parts[2])
             access.remove_user(uid)
@@ -774,7 +951,7 @@ async def admin_input_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
         if not tokens:
             return
         target = tokens[0]
-        role = "admin" if len(tokens) > 1 and tokens[1].lower() == "admin" else "user"
+        role = _parse_role_tokens(tokens)
         uid, username, first_name = await _resolve_user(context, target)
         if uid is None:
             await message.reply_text(
@@ -789,17 +966,10 @@ async def admin_input_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
             uid, role=role, username=username, first_name=first_name,
             added_by=user.id,
         )
-        if role == "admin":
-            await _notify_user(
-                context, uid, "👑 Вам выданы права администратора.", is_admin=True
-            )
-        else:
-            await _notify_user(
-                context, uid, "✅ Вам открыт доступ к боту.", is_admin=False
-            )
+        await _notify_role_change(context, uid, role)
         _pending_input.pop(user.id, None)
         card_text, kb = _user_card_view(uid)
-        label = "администратора" if role == "admin" else "пользователя"
+        label = _ROLE_GENITIVE.get(role, role)
         await message.reply_text(
             f"✅ <code>{uid}</code> добавлен(а) как {label}.\n\n{card_text}",
             reply_markup=kb, parse_mode="HTML",

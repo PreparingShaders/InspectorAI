@@ -94,9 +94,9 @@ def _ensure_tables() -> None:
 
 
 def get_user_limit(user_id: int) -> int | None:
-    """Дневной лимит кредитов; None — без лимита (активный администратор)."""
+    """Дневной лимит кредитов; None — без лимита (активный PRO или админ)."""
     user = access.get_user(user_id)
-    if user and user.status == "active" and user.role == "admin":
+    if user and user.status == "active" and user.role in ("admin", "pro"):
         return None
     if user and user.daily_limit is not None:
         return int(user.daily_limit)
@@ -219,9 +219,18 @@ async def begin(user_id: int, kind: str, *, credits: int | None = None,
     cost = int(credits if credits is not None else config.CREDIT_COSTS.get(kind, 1))
     cost = max(0, cost)
     async with _lock:
-        if access.is_blocked(user_id):
+        account = access.get_user(user_id)
+        if account is None:
+            raise UsageDenied(
+                "🚫 Ваш доступ к боту отозван. Обратитесь к администратору."
+            )
+        if account.status == "blocked":
             raise UsageDenied(
                 "🚫 Ваш доступ к боту заблокирован. Обратитесь к администратору."
+            )
+        if account.status == "removed":
+            raise UsageDenied(
+                "🚫 Ваш доступ к боту отозван. Обратитесь к администратору."
             )
         max_inflight = max(1, int(config.MAX_INFLIGHT_PER_USER))
         if _inflight.get(user_id, 0) >= max_inflight:

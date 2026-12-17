@@ -3,6 +3,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+import access
 import config
 from handlers import common_handlers
 from transcription import TranscriptionResult
@@ -17,6 +18,8 @@ def clear_admin_cache():
 
 def make_update(chat_type="supergroup", chat_id=-100, user_id=1, voice=None, audio=None,
                 bot_status="administrator"):
+    # В реальном боте любой написавший регистрируется в access до обработчиков.
+    access.ensure_user(user_id)
     media = voice if voice is not None else audio
     message = SimpleNamespace(
         message_id=10,

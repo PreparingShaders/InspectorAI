@@ -10,7 +10,7 @@ from telegram.ext import ContextTypes
 
 import config
 from config import (
-    AUTH_QUESTION, CHECK_WORDS, NUTRITION_TRIGGERS,
+    CHECK_WORDS, NUTRITION_TRIGGERS,
     GEMINI_MODELS, NUTRITION_MODELS, TRIGGERS
 )
 import access
@@ -46,7 +46,7 @@ async def hide_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def show_model_selection(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     if user_id not in authorized_users:
-        await update.effective_message.reply_text(AUTH_QUESTION)
+        await update.effective_message.reply_text(access.auth_denied_text(user_id))
         return
 
     await asyncio.to_thread(update_model_mappings)
@@ -133,6 +133,11 @@ async def handle_private(update: Update, context: ContextTypes.DEFAULT_TYPE, voi
 async def handle_group(update: Update, context: ContextTypes.DEFAULT_TYPE, voice_text: str = None):
     message = update.message
     if not message: return
+    user = update.effective_user
+    # В группах бот открыт для всех, но заблокированные/удалённые/очищенные
+    # пользователи игнорируются (обычные регистрируются автоматически).
+    if user is None or user.id not in authorized_users:
+        return
     
     raw_text = voice_text or message.text or message.caption or ""
     
@@ -198,8 +203,10 @@ async def _is_bot_admin(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> boo
 async def _can_process_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
     chat = update.effective_chat
     user = update.effective_user
+    if user is None or user.id not in authorized_users:
+        return False
     if chat.type == "private":
-        return bool(user and user.id in authorized_users)
+        return True
     # В группах доступ определяется автоматически: бот должен быть админом.
     # ALLOWED_GROUP_IDS можно указать вручную как исключение/принудительное разрешение.
     if chat.id in config.ALLOWED_GROUP_IDS:
@@ -233,10 +240,16 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if chat.type == "private" and user:
             await message.reply_text(access.auth_denied_text(user.id))
         elif chat.type in ("group", "supergroup"):
-            logger.info(
-                "Голосовое из чата %s (id=%s) пропущено: бот не администратор чата",
-                getattr(chat, "title", "?"), chat.id,
-            )
+            if user is not None and not access.is_authorized(user.id):
+                logger.info(
+                    "Голосовое от пользователя id=%s в чате %s пропущено: нет доступа",
+                    user.id, chat.id,
+                )
+            else:
+                logger.info(
+                    "Голосовое из чата %s (id=%s) пропущено: бот не администратор чата",
+                    getattr(chat, "title", "?"), chat.id,
+                )
         return
 
     duration = getattr(media, "duration", 0) or 0
@@ -350,7 +363,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = query.from_user.id
 
     if user_id not in authorized_users:
-        await query.answer(text=AUTH_QUESTION, show_alert=True)
+        await query.answer(text=access.auth_denied_text(user_id), show_alert=True)
         return
     
     await query.answer()

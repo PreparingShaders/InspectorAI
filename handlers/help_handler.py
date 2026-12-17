@@ -3,6 +3,7 @@ import html
 from telegram import Update
 from telegram.ext import ContextTypes
 
+import config
 from config import CHECK_WORDS, FINANCE_WORDS, NUTRITION_TRIGGERS, TRIGGERS
 import access
 
@@ -11,7 +12,7 @@ def _join(items: list[str]) -> str:
     return ", ".join(f"<code>{html.escape(item)}</code>" for item in items)
 
 
-def build_help_text(is_admin: bool = False) -> str:
+def build_help_text(is_admin: bool = False, is_pro: bool = False) -> str:
     triggers = _join(TRIGGERS)
     check_words = _join(CHECK_WORDS)
     nutrition_triggers = _join(NUTRITION_TRIGGERS)
@@ -20,9 +21,17 @@ def build_help_text(is_admin: bool = False) -> str:
     text = (
         "📖 <b>Справка по боту</b>\n\n"
 
+        "🔐 <b>Доступ</b>\n"
+        "Доступ открывается автоматически при первом сообщении боту: вы становитесь "
+        f"обычным пользователем с дневным лимитом {config.DAILY_CREDIT_LIMIT} кредитов. "
+        "Статус, лимит и остаток — /status или кнопка «👤 Мой статус».\n"
+        "/pro — запросить подписку PRO (безлимит на все функции; заявка уходит "
+        "администраторам).\n\n"
+
         "🤖 <b>Общие команды</b>\n"
         "/start — показать главное меню\n"
         "/help — эта справка\n"
+        "/status — ваш статус, лимит и остаток кредитов\n"
         "/limit — остаток дневного лимита кредитов\n"
         "/model — выбрать модель ИИ\n"
         "/profile — настроить профиль (пол, возраст, рост, вес, активность, цель)\n"
@@ -68,11 +77,17 @@ def build_help_text(is_admin: bool = False) -> str:
         "В группах бот отвечает на сообщения с триггером, а голосовые расшифровывает всегда.\n"
         "Модель для ответов и еды можно сменить командой /model."
     )
+    if is_pro and not is_admin:
+        text += (
+            "\n\n⭐ <b>Подписка PRO</b>\n"
+            "Безлимитный доступ ко всем функциям бота без дневного лимита и общего "
+            "предохранителя."
+        )
     if is_admin:
         text += (
             "\n\n🛠 <b>Админ-панель</b>\n"
-            "/admin или кнопка «🛠 Админ-панель» — управление пользователями, ролями, "
-            "лимитами, блокировками и просмотр статистики кнопками.\n"
+            "/admin или кнопка «🛠 Админ-панель» — управление пользователями, ролями "
+            "(admin, pro, user), лимитами, блокировками и просмотр статистики кнопками.\n"
             "Команды тоже работают: /users, /add, /remove, /block, /unblock, "
             "/role, /setlimit, /stats."
         )
@@ -86,8 +101,9 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = getattr(update, "effective_user", None)
     user_id = getattr(user, "id", None)
     is_admin = isinstance(user_id, int) and access.is_admin(user_id)
+    is_pro = isinstance(user_id, int) and access.is_pro(user_id)
     await message.reply_text(
-        build_help_text(is_admin=is_admin),
+        build_help_text(is_admin=is_admin, is_pro=is_pro),
         parse_mode="HTML",
         message_thread_id=getattr(message, "message_thread_id", None),
     )

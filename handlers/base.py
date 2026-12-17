@@ -11,13 +11,21 @@ from config import AUTH_QUESTION
 from utils import to_html, get_model_short_name
 
 
-def get_main_keyboard(is_admin: bool = False) -> ReplyKeyboardMarkup:
+def get_main_keyboard(is_admin: bool = False, is_pro: bool = False) -> ReplyKeyboardMarkup:
     keyboard = [
         [KeyboardButton("🥗 Нутрициолог"), KeyboardButton("🏋️ Тренировки")],
         [KeyboardButton("📊 Полный анализ"), KeyboardButton("🤖 Сменить модель")]
     ]
     if is_admin:
         keyboard.append([KeyboardButton("🛠 Админ-панель")])
+        keyboard.append([KeyboardButton("👤 Мой статус")])
+    elif is_pro:
+        keyboard.append([KeyboardButton("👤 Мой статус")])
+    else:
+        keyboard.append([
+            KeyboardButton("👤 Мой статус"),
+            KeyboardButton("⭐ Запросить PRO"),
+        ])
     return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
 
 
@@ -26,7 +34,10 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if user_id in authorized_users:
         await update.effective_message.reply_text(
             "Клавиатура на месте! Чем займемся?",
-            reply_markup=get_main_keyboard(is_admin=access.is_admin(user_id))
+            reply_markup=get_main_keyboard(
+                is_admin=access.is_admin(user_id),
+                is_pro=access.is_pro(user_id),
+            )
         )
     else:
         await update.effective_message.reply_text(access.auth_denied_text(user_id))
@@ -35,8 +46,10 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cancel_conversation(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     user = getattr(update, "effective_user", None)
     is_admin = bool(user and access.is_admin(user.id))
+    is_pro = bool(user and access.is_pro(user.id))
     await update.effective_message.reply_text(
-        'Действие отменено.', reply_markup=get_main_keyboard(is_admin=is_admin)
+        'Действие отменено.',
+        reply_markup=get_main_keyboard(is_admin=is_admin, is_pro=is_pro)
     )
     # context.user_data.clear() # Удаляем очистку, чтобы сохранить user_selected_model и другие данные
     return ConversationHandler.END

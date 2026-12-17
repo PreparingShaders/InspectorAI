@@ -180,8 +180,9 @@ CREDIT_COSTS = {
     "voice": 1,  # за каждую начатую минуту аудио
 }
 # Дневной лимит кредитов на обычного пользователя (0 — без лимита).
+# Роли PRO и admin не ограничиваются личным лимитом и общим предохранителем.
 DAILY_CREDIT_LIMIT = int(os.getenv("DAILY_CREDIT_LIMIT", "30"))
-# Общий дневной лимит на всех не-админов (0 — без ограничения).
+# Общий дневной лимит на обычных пользователей (0 — без ограничения).
 GLOBAL_DAILY_CREDIT_LIMIT = int(os.getenv("GLOBAL_DAILY_CREDIT_LIMIT", "300"))
 # Минимальная пауза между запросами одного пользователя, сек.
 REQUEST_COOLDOWN_SECONDS = float(os.getenv("REQUEST_COOLDOWN_SECONDS", "2"))

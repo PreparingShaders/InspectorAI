@@ -7,8 +7,9 @@ from itertools import groupby
 from operator import itemgetter
 from datetime import datetime, timedelta
 
+import access
 from handlers.state import authorized_users
-from config import AUTH_QUESTION, get_system_prompt_trainer
+from config import get_system_prompt_trainer
 from handlers.base import cancel_conversation
 from llm_service import process_llm
 from workouts import (
@@ -62,7 +63,7 @@ def get_workouts_inline_keyboard() -> InlineKeyboardMarkup:
 async def show_workouts_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     if user_id not in authorized_users:
-        await update.effective_message.reply_text(AUTH_QUESTION)
+        await update.effective_message.reply_text(access.auth_denied_text(user_id))
         return
     
     text = "<b>🏋️ Меню Тренировок:</b>"
@@ -75,7 +76,7 @@ async def show_workouts_menu(update: Update, context: ContextTypes.DEFAULT_TYPE)
 async def start_add_workout(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     user_id = update.effective_user.id
     if user_id not in authorized_users:
-        await update.effective_message.reply_text(AUTH_QUESTION)
+        await update.effective_message.reply_text(access.auth_denied_text(user_id))
         return ConversationHandler.END
 
     if update.callback_query:
@@ -228,7 +229,7 @@ def _clear_add_workout_data(context: ContextTypes.DEFAULT_TYPE):
 async def show_my_workouts(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     if user_id not in authorized_users:
-        await update.effective_message.reply_text(AUTH_QUESTION)
+        await update.effective_message.reply_text(access.auth_denied_text(user_id))
         return
 
     workouts = get_workout_templates(user_id)

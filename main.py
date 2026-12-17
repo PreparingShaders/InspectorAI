@@ -21,13 +21,16 @@ from telegram.ext import (
     CommandHandler,
     MessageHandler,
     CallbackQueryHandler,
+    TypeHandler,
     filters,
     ContextTypes
 )
 
+import access
 from config import BOT_TOKEN
 from handlers.base import start # Импортируем напрямую start
 from handlers.help_handler import help_command
+from handlers.pro_handlers import pro_request_command
 from handlers.common_handlers import (
     show_model_selection, handle_private,
     handle_group, callback_handler, handle_voice,
@@ -94,6 +97,25 @@ async def backup_job(context: ContextTypes.DEFAULT_TYPE):
     if created:
         logging.info("💾 Создано резервных копий: %s", len(created))
 
+async def register_visitor(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Любой, кто написал боту, автоматически становится обычным пользователем.
+
+    Работает в группе -2, то есть до всех остальных обработчиков. Существующие
+    записи (админы, заблокированные, удалённые) не меняются.
+    """
+    user = update.effective_user
+    if not user or getattr(user, "is_bot", False):
+        return
+    try:
+        access.ensure_user(
+            user.id,
+            username=getattr(user, "username", None),
+            first_name=getattr(user, "first_name", None),
+        )
+    except Exception as e:
+        logging.warning("Не удалось авто-зарегистрировать %s: %s", user.id, e)
+
+
 async def post_init(application):
     """Публикует список команд в меню Telegram (кнопка «Меню»)."""
     try:
@@ -103,7 +125,9 @@ async def post_init(application):
             BotCommand("model", "Выбрать модель ИИ"),
             BotCommand("profile", "Настроить профиль питания"),
             BotCommand("cancel", "Отменить текущее действие"),
+            BotCommand("status", "Мой статус и остаток лимита"),
             BotCommand("limit", "Остаток дневного лимита"),
+            BotCommand("pro", "Запросить подписку PRO"),
             BotCommand("admin", "Админ-панель"),
         ])
     except Exception as e:
@@ -139,6 +163,9 @@ def main():
 
     # --- РЕГИСТРАЦИЯ ХЕНДЛЕРОВ ---
 
+    # 0. Авторегистрация любого написавшего (обычный пользователь с базовым лимитом).
+    app.add_handler(TypeHandler(Update, register_visitor), group=-2)
+
     # 1. Диалоги
     app.add_handler(profile_setup_handler)
     app.add_handler(add_workout_conversation_handler)
@@ -157,8 +184,10 @@ def main():
     # Старые команды для обратной совместимости
     app.add_handler(CommandHandler("model", show_model_selection))
 
-    # 2.1. Лимиты и админ-панель
+    # 2.1. Лимиты, PRO и админ-панель
+    app.add_handler(CommandHandler("status", limit_command))
     app.add_handler(CommandHandler("limit", limit_command))
+    app.add_handler(CommandHandler("pro", pro_request_command))
     app.add_handler(CommandHandler("admin", admin_panel_command))
     app.add_handler(CommandHandler("users", admin_users_command))
     app.add_handler(CommandHandler("add", admin_add_command))
@@ -173,6 +202,8 @@ def main():
     # Админ-панель: кнопка на клавиатуре, ввод текста после «Добавить»/«Лимит»,
     # инлайн-кнопки (adm:...). Должны идти раньше общих обработчиков.
     app.add_handler(MessageHandler(filters.Regex(r"^🛠 Админ-панель$"), admin_panel_button))
+    app.add_handler(MessageHandler(filters.Regex(r"^👤 Мой статус$"), limit_command))
+    app.add_handler(MessageHandler(filters.Regex(r"^⭐ Запросить PRO$"), pro_request_command))
     app.add_handler(MessageHandler(
         filters.ChatType.PRIVATE & ~filters.COMMAND & admin_pending_input_filter,
         admin_input_handler,

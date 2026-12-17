@@ -6,6 +6,7 @@ import pytest
 import json
 from datetime import datetime, timedelta, timezone
 
+import access
 import config
 import factcheck
 import llm_service
@@ -478,6 +479,7 @@ async def test_process_llm_inspector_renders_validated_json_and_button(monkeypat
     update.effective_chat.id = 555
     update.effective_chat.type = "private"
     update.effective_user.id = 7
+    access.ensure_user(7)
 
     await llm_service.process_llm(update, context, "чекай новость", mode="inspector")
 
