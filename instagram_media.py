@@ -82,6 +82,10 @@ def _download_sync(
             "socket_timeout": 20,
             "restrictfilenames": True,
             "overwrites": True,
+            # yt-dlp по умолчанию проверяет TLS только по certifi и игнорирует
+            # системные сертификаты и SSL_CERT_FILE. На машинах с Kaspersky
+            # (или другим TLS-прокси) это даёт CERTIFICATE_VERIFY_FAILED.
+            "compat_opts": ["no-certifi"],
         }
         if progress_callback is not None:
             def _progress_hook(data: dict[str, Any]) -> None:

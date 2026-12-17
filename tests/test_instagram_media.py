@@ -73,6 +73,7 @@ def test_download_sync_picks_progressive_mp4(monkeypatch, tmp_path):
     assert "format_id!^=dash" in opts["format"]
     assert opts["max_filesize"] == 45 * 1024 * 1024
     assert opts["noplaylist"] is True
+    assert opts["compat_opts"] == ["no-certifi"]
 
 
 def test_download_sync_retries_transient_failure(monkeypatch, tmp_path):
