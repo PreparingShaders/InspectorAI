@@ -8,7 +8,9 @@ import pytest
 import instagram_media
 
 
-def _fake_ytdlp(monkeypatch, *, info=None, write=True, filename="reel.mp4"):
+def _fake_ytdlp(
+    monkeypatch, *, info=None, write=True, filename="reel.mp4", events=None
+):
     captured = {}
 
     class FakeYDL:
@@ -27,6 +29,9 @@ def _fake_ytdlp(monkeypatch, *, info=None, write=True, filename="reel.mp4"):
                 if filename != dest.name:
                     dest = dest.with_name(filename)
                 dest.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 128)
+            for event in events or []:
+                for hook in captured["opts"].get("progress_hooks") or []:
+                    hook(event)
             result = {
                 "width": 720,
                 "height": 1280,
@@ -59,6 +64,49 @@ def test_download_sync_picks_progressive_mp4(monkeypatch, tmp_path):
     assert "format_id!^=dash" in opts["format"]
     assert opts["max_filesize"] == 45 * 1024 * 1024
     assert opts["noplaylist"] is True
+
+
+def test_download_sync_reports_progress_percent(monkeypatch, tmp_path):
+    events = [
+        {"status": "downloading", "downloaded_bytes": 50, "total_bytes": 200},
+        {
+            "status": "downloading",
+            "downloaded_bytes": 150,
+            "total_bytes_estimate": 200,
+        },
+        {"status": "downloading", "downloaded_bytes": 10},
+        {"status": "finished"},
+    ]
+    _fake_ytdlp(monkeypatch, events=events)
+    seen = []
+
+    instagram_media._download_sync(
+        "https://www.instagram.com/reel/ABC/",
+        str(tmp_path),
+        progress_callback=seen.append,
+    )
+
+    assert seen[0]["status"] == "downloading"
+    assert seen[0]["percent"] == 25
+    assert seen[0]["downloaded_bytes"] == 50
+    assert seen[0]["total_bytes"] == 200
+    assert seen[1]["percent"] == 75
+    assert seen[2]["percent"] is None
+    assert seen[3] == {"status": "finished", "percent": 100}
+
+
+def test_progress_callback_errors_do_not_break_download(monkeypatch, tmp_path):
+    _fake_ytdlp(monkeypatch, events=[{"status": "finished"}])
+
+    def broken_callback(info):
+        raise RuntimeError("boom")
+
+    media = instagram_media._download_sync(
+        "https://www.instagram.com/reel/ABC/",
+        str(tmp_path),
+        progress_callback=broken_callback,
+    )
+    assert Path(media["path"]).is_file()
 
 
 def test_download_sync_respects_cookies_file(monkeypatch, tmp_path):

@@ -1,3 +1,4 @@
+import asyncio
 import html
 import logging
 import os
@@ -246,38 +247,120 @@ def _instagram_reel_caption(user_name: str, text: str, reel_url: str) -> str:
     return "\n".join(lines)
 
 
+async def _update_reel_status(
+    context, chat_id: int, message_id, text: str
+) -> None:
+    if message_id is None:
+        return
+    try:
+        await context.bot.edit_message_text(
+            chat_id=chat_id, message_id=message_id, text=text
+        )
+    except Exception as e:
+        logging.debug("Не удалось обновить статус Reels: %s", e)
+
+
+async def _delete_reel_status(context, chat_id: int, message_id) -> None:
+    if message_id is None:
+        return
+    try:
+        await context.bot.delete_message(chat_id=chat_id, message_id=message_id)
+    except Exception as e:
+        logging.debug("Не удалось удалить статус Reels: %s", e)
+
+
 async def _send_instagram_reel_video(
     context, message, reel_url: str, text: str, user_name: str
 ) -> bool:
     """Скачивает Reels и отправляет его в чат как обычное воспроизводимое видео."""
-    with tempfile.TemporaryDirectory(prefix="ig_reel_") as tmp:
-        try:
-            media = await download_instagram_reel(reel_url, tmp)
-        except Exception as e:
-            logging.warning("⚠️ Не удалось скачать Instagram Reel %s: %s", reel_url, e)
-            return False
+    thread_id = getattr(message, "message_thread_id", None)
 
-        caption = _instagram_reel_caption(user_name, text, reel_url)
-        try:
-            await context.bot.send_video(
-                chat_id=message.chat_id,
-                video=media["path"],
-                caption=caption,
-                parse_mode="HTML",
-                supports_streaming=True,
-                message_thread_id=getattr(message, "message_thread_id", None),
-                write_timeout=120,
-                read_timeout=120,
+    # Показываем пользователю, что бот действительно начал работу.
+    status_message_id = None
+    try:
+        status_msg = await context.bot.send_message(
+            chat_id=message.chat_id,
+            text="⏳ Скачиваю Reels из Instagram…",
+            message_thread_id=thread_id,
+        )
+        status_message_id = getattr(status_msg, "message_id", None)
+    except Exception as e:
+        logging.debug("Не удалось показать статус Reels: %s", e)
+
+    latest_progress: dict[str, int | None] = {"percent": None}
+
+    def on_progress(info: dict) -> None:
+        if info.get("status") == "downloading":
+            latest_progress["percent"] = info.get("percent")
+
+    async def progress_updater() -> None:
+        last_shown = None
+        while True:
+            await asyncio.sleep(1.2)
+            pct = latest_progress["percent"]
+            if pct is None or pct == last_shown:
+                continue
+            last_shown = pct
+            await _update_reel_status(
+                context,
+                message.chat_id,
+                status_message_id,
+                f"⏳ Скачиваю Reels из Instagram… {pct}%",
             )
-        except Exception as e:
-            logging.error("⚠️ Не удалось отправить Instagram Reel: %s", e)
-            return False
 
-        try:
-            await message.delete()
-        except Exception as e:
-            logging.debug("Не удалось удалить исходное сообщение с Reel: %s", e)
-        return True
+    updater_task = (
+        asyncio.create_task(progress_updater())
+        if status_message_id is not None
+        else None
+    )
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="ig_reel_") as tmp:
+            try:
+                media = await download_instagram_reel(
+                    reel_url, tmp, progress_callback=on_progress
+                )
+            except Exception as e:
+                logging.warning(
+                    "⚠️ Не удалось скачать Instagram Reel %s: %s", reel_url, e
+                )
+                return False
+
+            await _update_reel_status(
+                context,
+                message.chat_id,
+                status_message_id,
+                "📤 Отправляю видео в Telegram…",
+            )
+            caption = _instagram_reel_caption(user_name, text, reel_url)
+            try:
+                await context.bot.send_video(
+                    chat_id=message.chat_id,
+                    video=media["path"],
+                    caption=caption,
+                    parse_mode="HTML",
+                    supports_streaming=True,
+                    message_thread_id=thread_id,
+                    write_timeout=120,
+                    read_timeout=120,
+                )
+            except Exception as e:
+                logging.error("⚠️ Не удалось отправить Instagram Reel: %s", e)
+                return False
+
+            try:
+                await message.delete()
+            except Exception as e:
+                logging.debug("Не удалось удалить исходное сообщение с Reel: %s", e)
+            return True
+    finally:
+        if updater_task is not None:
+            updater_task.cancel()
+            try:
+                await updater_task
+            except asyncio.CancelledError:
+                pass
+        await _delete_reel_status(context, message.chat_id, status_message_id)
 
 
 def _linkfix_keyboard(token: str, show_button: bool) -> InlineKeyboardMarkup | None:

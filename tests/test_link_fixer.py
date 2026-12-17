@@ -41,9 +41,12 @@ async def test_instagram_reel_sends_native_video(tmp_path, monkeypatch):
     video_path.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 128)
     calls = {}
 
-    async def fake_download(url, dest_dir):
+    async def fake_download(url, dest_dir, progress_callback=None):
         calls["url"] = url
         calls["dest_dir"] = dest_dir
+        calls["progress_callback"] = progress_callback
+        if progress_callback is not None:
+            progress_callback({"status": "finished", "percent": 100})
         return {
             "path": str(video_path),
             "width": 720,
@@ -69,7 +72,9 @@ async def test_instagram_reel_sends_native_video(tmp_path, monkeypatch):
     context = SimpleNamespace(
         bot=SimpleNamespace(
             send_video=AsyncMock(return_value=SimpleNamespace(message_id=88)),
-            send_message=AsyncMock(),
+            send_message=AsyncMock(return_value=SimpleNamespace(message_id=99)),
+            edit_message_text=AsyncMock(),
+            delete_message=AsyncMock(),
         )
     )
     update = SimpleNamespace(message=message, edited_message=None)
@@ -80,6 +85,7 @@ async def test_instagram_reel_sends_native_video(tmp_path, monkeypatch):
 
     assert calls["url"] == "https://www.instagram.com/reel/Dg8X35Gq3VH/"
     assert calls["dest_dir"]
+    assert callable(calls["progress_callback"])
     kwargs = context.bot.send_video.await_args.kwargs
     assert kwargs["chat_id"] == 123
     assert kwargs["video"] == str(video_path)
@@ -94,7 +100,17 @@ async def test_instagram_reel_sends_native_video(tmp_path, monkeypatch):
     )
     assert "igsh" not in kwargs["caption"]
     message.delete.assert_awaited_once()
-    context.bot.send_message.assert_not_awaited()
+    # Индикация: сначала статус скачивания, затем смена на отправку, затем удаление.
+    status_kwargs = context.bot.send_message.await_args.kwargs
+    assert "⏳" in status_kwargs["text"]
+    assert status_kwargs["chat_id"] == 123
+    assert status_kwargs["message_thread_id"] == 55
+    edits = [c.kwargs for c in context.bot.edit_message_text.await_args_list]
+    assert edits and edits[-1]["text"].startswith("📤")
+    assert edits[-1]["chat_id"] == 123
+    assert edits[-1]["message_id"] == 99
+    delete_kwargs = context.bot.delete_message.await_args.kwargs
+    assert delete_kwargs == {"chat_id": 123, "message_id": 99}
 
 
 @pytest.mark.asyncio
@@ -103,7 +119,7 @@ async def test_instagram_reel_send_failure_falls_back_to_link(tmp_path, monkeypa
     video_path = tmp_path / "reel.mp4"
     video_path.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 128)
 
-    async def fake_download(url, dest_dir):
+    async def fake_download(url, dest_dir, progress_callback=None):
         return {"path": str(video_path)}
 
     monkeypatch.setattr(utils, "download_instagram_reel", fake_download)
@@ -120,6 +136,8 @@ async def test_instagram_reel_send_failure_falls_back_to_link(tmp_path, monkeypa
         bot=SimpleNamespace(
             send_video=AsyncMock(side_effect=RuntimeError("too big")),
             send_message=AsyncMock(return_value=sent),
+            edit_message_text=AsyncMock(),
+            delete_message=AsyncMock(),
         )
     )
     update = SimpleNamespace(message=message, edited_message=None)
@@ -129,10 +147,16 @@ async def test_instagram_reel_send_failure_falls_back_to_link(tmp_path, monkeypa
     assert exc_info.value.__class__.__name__ == "ApplicationHandlerStop"
 
     context.bot.send_video.assert_awaited_once()
+    # Последнее send_message — уже ссылка-превью (первое — статус скачивания).
+    assert context.bot.send_message.await_count == 2
     kwargs = context.bot.send_message.await_args.kwargs
     assert "toinstagram.com" in kwargs["text"]
     assert "igsh" not in kwargs["text"]
     message.delete.assert_awaited_once()
+    # Статус удалён, мусора в чате не осталось.
+    context.bot.delete_message.assert_awaited_once_with(
+        chat_id=123, message_id=77
+    )
 
 
 def test_instagram_reel_cleans_query_and_uses_working_proxy():
