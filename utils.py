@@ -283,6 +283,9 @@ async def _delete_reel_status(context, chat_id: int, message_id) -> None:
         logging.debug("Не удалось удалить статус Reels: %s", e)
 
 
+_REEL_PROGRESS_INTERVAL = 1.2
+
+
 async def _send_instagram_reel_video(
     context, message, reel_url: str, text: str, user_name: str
 ) -> bool:
@@ -310,7 +313,7 @@ async def _send_instagram_reel_video(
     async def progress_updater() -> None:
         last_shown = None
         while True:
-            await asyncio.sleep(1.2)
+            await asyncio.sleep(_REEL_PROGRESS_INTERVAL)
             pct = latest_progress["percent"]
             if pct is None or pct == last_shown:
                 continue
@@ -328,6 +331,17 @@ async def _send_instagram_reel_video(
         else None
     )
 
+    async def stop_updater() -> None:
+        nonlocal updater_task
+        if updater_task is None:
+            return
+        updater_task.cancel()
+        try:
+            await updater_task
+        except asyncio.CancelledError:
+            pass
+        updater_task = None
+
     try:
         with tempfile.TemporaryDirectory(prefix="ig_reel_") as tmp:
             try:
@@ -340,6 +354,10 @@ async def _send_instagram_reel_video(
                 )
                 return False
 
+            # Сначала гарантированно останавливаем прогресс скачивания,
+            # иначе он может перезаписать статус отправки обратно на «Скачиваю…».
+            latest_progress["percent"] = None
+            await stop_updater()
             await _update_reel_status(
                 context,
                 message.chat_id,
@@ -368,12 +386,7 @@ async def _send_instagram_reel_video(
                 logging.debug("Не удалось удалить исходное сообщение с Reel: %s", e)
             return True
     finally:
-        if updater_task is not None:
-            updater_task.cancel()
-            try:
-                await updater_task
-            except asyncio.CancelledError:
-                pass
+        await stop_updater()
         await _delete_reel_status(context, message.chat_id, status_message_id)
 
 

@@ -1,3 +1,4 @@
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -123,6 +124,61 @@ async def test_instagram_reel_sends_native_video(tmp_path, monkeypatch):
     assert edits[-1]["message_id"] == 99
     delete_kwargs = context.bot.delete_message.await_args.kwargs
     assert delete_kwargs == {"chat_id": 123, "message_id": 99}
+
+
+@pytest.mark.asyncio
+async def test_reel_progress_does_not_overwrite_upload_status(tmp_path, monkeypatch):
+    utils._linkfix_store.clear()
+    monkeypatch.setattr(utils, "_REEL_PROGRESS_INTERVAL", 0.01)
+    video_path = tmp_path / "reel.mp4"
+    video_path.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 128)
+
+    async def fake_download(url, dest_dir, progress_callback=None):
+        progress_callback({"status": "downloading", "percent": 40})
+        await asyncio.sleep(0.04)
+        progress_callback({"status": "downloading", "percent": 80})
+        return {"path": str(video_path)}
+
+    monkeypatch.setattr(utils, "download_instagram_reel", fake_download)
+    edits: list[str] = []
+
+    async def edit_message_text(**kwargs):
+        edits.append(kwargs["text"])
+
+    async def slow_send_video(**kwargs):
+        # Пока видео загружается в Telegram, фоновый прогресс не должен
+        # возвращать статус «Скачиваю…».
+        await asyncio.sleep(0.08)
+        return SimpleNamespace(message_id=88)
+
+    context = SimpleNamespace(
+        bot=SimpleNamespace(
+            send_message=AsyncMock(return_value=SimpleNamespace(message_id=99)),
+            send_video=AsyncMock(side_effect=slow_send_video),
+            edit_message_text=AsyncMock(side_effect=edit_message_text),
+            delete_message=AsyncMock(),
+        )
+    )
+    message = SimpleNamespace(
+        text="https://www.instagram.com/reel/Dg8X35Gq3VH/?igsh=abc",
+        caption=None,
+        from_user=SimpleNamespace(id=list(utils.authorized_users)[0], first_name="Алексей"),
+        chat_id=123,
+        message_thread_id=None,
+        delete=AsyncMock(),
+    )
+    update = SimpleNamespace(message=message, edited_message=None)
+
+    with pytest.raises(Exception) as exc_info:
+        await utils.link_fixer_logic(update, context)
+    assert exc_info.value.__class__.__name__ == "ApplicationHandlerStop"
+
+    # Прогресс во время скачивания показывался...
+    assert any(t.startswith("⏳") and t.endswith("%") for t in edits)
+    # ...но после перехода к отправке статус «Скачиваю…» больше не появлялся.
+    upload_idx = next(i for i, t in enumerate(edits) if t.startswith("📤"))
+    assert all("⏳" not in t for t in edits[upload_idx + 1:])
+    assert edits[-1].startswith("📤")
 
 
 @pytest.mark.asyncio
