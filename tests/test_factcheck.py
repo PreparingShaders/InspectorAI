@@ -569,3 +569,46 @@ def test_insufficient_render_does_not_show_fake_25_percent():
     expanded = factcheck.render_sources_html(result, "<b>Gemini: test</b>")
     assert "25%" not in expanded
     assert "Не хватает источников." in expanded
+
+
+BING_SAMPLE_RSS = """<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel>
+<item xmlns:News="https://www.bing.com/news/search">
+  <title>МИД Сирии осудил удар Израиля по посту ООН</title>
+  <link>http://www.bing.com/news/apiclick.aspx?ref=FexRss&amp;url=https%3a%2f%2fria.ru%2fnews%2f1&amp;c=123</link>
+  <description>МИД Сирии осудил удар по посту ООН, погибли миротворцы.</description>
+  <pubDate>Wed, 16 Dec 2026 16:00:00 GMT</pubDate>
+  <News:Source>РИА Новости</News:Source>
+</item>
+</channel></rss>""".encode("utf-8")
+
+
+def test_parse_bing_news_rss_extracts_real_url_snippet_date_and_source():
+    items = web_utils._parse_bing_news_rss(BING_SAMPLE_RSS)
+    assert len(items) == 1
+    item = items[0]
+    assert item["href"] == "https://ria.ru/news/1"
+    assert item["source"] == "РИА Новости"
+    assert item["published_at"] == "2026-12-16 16:00 UTC"
+    assert "погибли миротворцы" in item["body"]
+
+
+def test_search_news_combines_bing_and_google_and_isolates_failure(monkeypatch):
+    monkeypatch.setattr(
+        web_utils, "_search_bing_news_sync",
+        lambda q, p: web_utils._parse_bing_news_rss(BING_SAMPLE_RSS),
+    )
+    monkeypatch.setattr(
+        web_utils, "_search_google_news_sync",
+        lambda q, p: web_utils._parse_google_news_rss(SAMPLE_RSS),
+    )
+    combined = web_utils._search_news_sync("запрос", "w")
+    assert len(combined) == 2
+    assert combined[0]["href"] == "https://ria.ru/news/1"
+
+    def broken(*a, **k):
+        raise RuntimeError("rss down")
+    monkeypatch.setattr(web_utils, "_search_bing_news_sync", broken)
+    fallback = web_utils._search_news_sync("запрос", "w")
+    assert len(fallback) == 1
+    assert fallback[0]["source"] == "РИА Новости"

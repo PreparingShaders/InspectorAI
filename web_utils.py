@@ -15,6 +15,7 @@ import re
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -34,6 +35,7 @@ TRUSTED_SITES = [
 _NEWS_PERIOD = {"d": "1d", "w": "7d", "m": "30d", "y": "1y"}
 _NEWS_TIMEOUT = 8
 _NEWS_MAX_ITEMS = 5
+_MAX_TOTAL_RESULTS = 10
 _PAGE_TIMEOUT = 6
 _PAGE_MAX_BYTES = 400_000
 _PAGE_MAX_FETCHES = 5
@@ -307,16 +309,38 @@ def _decode_html(raw: bytes, encoding: str | None) -> str:
 
 
 def _search_ddgs_sync(refined_query: str, clean_q: str, period: str) -> list[dict]:
-    with DDGS() as ddgs:
-        results = list(
-            ddgs.text(refined_query, region="ru-ru", timelimit=period, max_results=8)
-        )
-        if not results:
-            results = list(ddgs.text(clean_q[:100], region="ru-ru", max_results=5))
-        return results or []
+    """DDGS с перебором рабочих бэкендов.
+
+    DuckDuckGo-бэкенд периодически падает с SSL-ошибкой (VPN/прокси/сеть),
+    поэтому пробуем несколько движков по очереди, а последним — общий auto.
+    """
+    attempts = [
+        ("bing,yahoo,yandex", refined_query, 8),
+        ("bing", refined_query, 8),
+        ("yahoo", clean_q[:100], 5),
+        ("auto", refined_query, 8),
+    ]
+    last_error: Exception | None = None
+    for backend, query, max_results in attempts:
+        try:
+            with DDGS() as ddgs:
+                results = list(
+                    ddgs.text(
+                        query, region="ru-ru", timelimit=period,
+                        max_results=max_results, backend=backend,
+                    )
+                )
+            if results:
+                return results
+        except Exception as e:
+            last_error = e
+            logger.debug("DDGS backend %s недоступен: %s", backend, e)
+    if last_error:
+        logger.info("DDGS недоступен, использую новостные RSS: %s", last_error)
+    return []
 
 
-def _search_news_sync(clean_q: str, period: str) -> list[dict]:
+def _search_google_news_sync(clean_q: str, period: str) -> list[dict]:
     """Google News RSS: быстрее индексирует свежие новости, чем DDGS."""
     query = clean_q[:160]
     when = _NEWS_PERIOD.get(period)
@@ -334,6 +358,92 @@ def _search_news_sync(clean_q: str, period: str) -> list[dict]:
     )
     resp.raise_for_status()
     return _parse_google_news_rss(resp.content)
+
+
+def _parse_bing_news_rss(xml_bytes: bytes, max_items: int = _NEWS_MAX_ITEMS) -> list[dict]:
+    """Bing News RSS: отдаёт реальные URL статей, сниппеты и даты."""
+    try:
+        root = ET.fromstring(xml_bytes)
+    except ET.ParseError as e:
+        logger.warning("Не удалось разобрать Bing News RSS: %s", e)
+        return []
+
+    results: list[dict] = []
+    for item in root.findall(".//item")[:max_items]:
+        title = (item.findtext("title") or "").strip()
+        raw_link = (item.findtext("link") or "").strip()
+        if not title or not raw_link:
+            continue
+
+        href = raw_link
+        try:
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(raw_link).query)
+            if query.get("url"):
+                href = urllib.parse.unquote(query["url"][0]).strip()
+        except ValueError:
+            pass
+        if not href.lower().startswith(("http://", "https://")):
+            continue
+
+        description = item.findtext("description") or ""
+        snippet = re.sub(r"<[^>]+>", " ", html.unescape(description))
+        snippet = re.sub(r"\s+", " ", snippet).strip()
+
+        published_raw = (item.findtext("pubDate") or "").strip()
+        published_dt = parse_published_datetime(published_raw)
+        published_at = _format_dt(published_dt) if published_dt else (published_raw or "не указана")
+
+        source = ""
+        for child in list(item):
+            tag = child.tag.split("}")[-1].lower()
+            if tag == "source" and (child.text or "").strip():
+                source = (child.text or "").strip()
+                break
+        source_url = ""
+        if not source:
+            try:
+                source = urllib.parse.urlsplit(href).hostname or ""
+            except ValueError:
+                source = ""
+
+        results.append({
+            "title": title,
+            "href": href,
+            "body": snippet,
+            "published_dt": published_dt,
+            "published_at": published_at,
+            "source": source,
+            "source_url": source_url,
+        })
+    return results
+
+
+def _search_bing_news_sync(clean_q: str, period: str) -> list[dict]:
+    url = (
+        "https://www.bing.com/news/search?q="
+        + urllib.parse.quote_plus(clean_q[:160])
+        + "&format=rss&setlang=ru&cc=ru"
+    )
+    resp = requests.get(url, timeout=_NEWS_TIMEOUT, headers={"User-Agent": _UA})
+    resp.raise_for_status()
+    return _parse_bing_news_rss(resp.content)
+
+
+def _search_news_sync(clean_q: str, period: str) -> list[dict]:
+    """Новостные RSS: Bing News (сниппеты + реальные ссылки) и Google News (свежесть)."""
+    def run(fn):
+        try:
+            return fn(clean_q, period)
+        except Exception as e:
+            logger.warning("Новостной RSS %s недоступен: %s", fn.__name__, e)
+            return []
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        bing_f = pool.submit(run, _search_bing_news_sync)
+        google_f = pool.submit(run, _search_google_news_sync)
+        bing_res = bing_f.result()
+        google_res = google_f.result()
+    return (bing_res or []) + (google_res or [])
 
 
 def _parse_google_news_rss(xml_bytes: bytes, max_items: int = _NEWS_MAX_ITEMS) -> list[dict]:
@@ -377,6 +487,34 @@ def _parse_google_news_rss(xml_bytes: bytes, max_items: int = _NEWS_MAX_ITEMS) -
 def _collect_results(ddgs_results: list[dict], news_results: list[dict]) -> list[dict]:
     collected: list[dict] = []
     seen_titles: set[str] = set()
+    seen_urls: set[str] = set()
+
+    def _add(result: dict) -> bool:
+        if len(collected) >= _MAX_TOTAL_RESULTS:
+            return False
+        title = (result.get("title") or "").strip()
+        href = (result.get("href") or "").strip()
+        if not title or not href:
+            return True
+        if href.lower() in seen_urls:
+            return True
+        title_key = re.sub(r"\s+", " ", title.lower())[:60]
+        if title_key and title_key in seen_titles:
+            return True
+        seen_urls.add(href.lower())
+        if title_key:
+            seen_titles.add(title_key)
+        item = dict(result)
+        if not isinstance(item.get("published_dt"), datetime):
+            item["published_dt"] = parse_published_datetime(
+                item.get("published_at") or item.get("published")
+            )
+        if not item.get("published_at"):
+            item["published_at"] = _format_dt(item.get("published_dt"))
+        if not item.get("body") and item.get("snippet"):
+            item["body"] = item["snippet"]
+        collected.append(item)
+        return True
 
     for r in ddgs_results:
         title = (r.get("title") or "").strip()
@@ -386,37 +524,19 @@ def _collect_results(ddgs_results: list[dict], news_results: list[dict]) -> list
             continue
         if not href.lower().startswith(("http://", "https://")):
             continue
-        key = title.lower()[:80]
-        if key and key in seen_titles:
-            continue
-        if key:
-            seen_titles.add(key)
-        published_dt = parse_published_datetime(r.get("published_at") or r.get("published"))
-        collected.append({
+        if not _add({
             "title": title or "Без заголовка",
             "body": body,
             "href": href,
-            "published_dt": published_dt,
-            "published_at": _format_dt(published_dt) if published_dt else "не указана",
+            "published_at": r.get("published_at") or r.get("published"),
             "source": r.get("source") or "",
             "source_url": r.get("source_url") or "",
-        })
+        }):
+            break
 
     for r in news_results:
-        title = (r.get("title") or "").strip()
-        href = (r.get("href") or "").strip()
-        if not title or not href:
-            continue
-        key = title.lower()[:80]
-        if key in seen_titles:
-            continue
-        seen_titles.add(key)
-        item = dict(r)
-        if not isinstance(item.get("published_dt"), datetime):
-            item["published_dt"] = parse_published_datetime(item.get("published_at"))
-        if not item.get("published_at"):
-            item["published_at"] = _format_dt(item.get("published_dt"))
-        collected.append(item)
+        if not _add(r):
+            break
 
     return collected
 
