@@ -9,13 +9,18 @@ import asyncio
 import logging
 import os
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
 
+# Отдельная ссылка на sleep, чтобы тесты могли не ждать реальные паузы.
+_sleep = time.sleep
+
 DEFAULT_MAX_VIDEO_MB = 45
 DEFAULT_MAX_CONCURRENT = 2
+DEFAULT_MAX_ATTEMPTS = 3
 
 # Ограничиваем число одновременных загрузок, чтобы не забивать канал/CPU.
 _SEMAPHORE = threading.BoundedSemaphore(
@@ -110,13 +115,37 @@ def _download_sync(
             else:
                 logger.warning("INSTAGRAM_COOKIES_FILE не найден: %s", cookie_path)
 
-        try:
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(url, download=True)
-        except InstagramMediaError:
-            raise
-        except Exception as e:
-            raise InstagramMediaError(str(e) or type(e).__name__) from e
+        info = None
+        last_error: Exception | None = None
+        for attempt in range(1, DEFAULT_MAX_ATTEMPTS + 1):
+            try:
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    info = ydl.extract_info(url, download=True)
+                last_error = None
+                break
+            except Exception as e:
+                last_error = e
+                # Частично скачанный файл от неудачной попытки не должен
+                # смешиваться со следующей попыткой.
+                for leftover in Path(dest_dir).glob("reel.*"):
+                    try:
+                        leftover.unlink()
+                    except OSError:
+                        pass
+                if attempt < DEFAULT_MAX_ATTEMPTS:
+                    logger.warning(
+                        "Instagram Reels: попытка %s/%s не удалась (%s), пробую ещё раз",
+                        attempt,
+                        DEFAULT_MAX_ATTEMPTS,
+                        (str(e) or type(e).__name__).splitlines()[0][:200],
+                    )
+                    _sleep(0.8 * attempt)
+        if last_error is not None:
+            raise InstagramMediaError(
+                str(last_error) or type(last_error).__name__
+            ) from last_error
+        if info is None:
+            raise InstagramMediaError("Instagram не вернул данные видео")
 
         if not isinstance(info, dict):
             raise InstagramMediaError("Instagram не вернул данные видео")

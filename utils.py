@@ -216,14 +216,28 @@ def rewrite_links(text: str) -> tuple[list[str], int] | None:
 _INSTAGRAM_REEL_PATH_RE = re.compile(
     r"^/(?:[A-Za-z0-9_.]+/)?(?:reel|reels|tv)/[A-Za-z0-9_-]+/?$"
 )
+_INVISIBLE_URL_CHARS_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff]")
+_URL_TRAILING_CHARS = ".,;:!?)]}>\"'»…"
+
+
+def _clean_url_token(raw: str) -> str:
+    """Убирает невидимые символы и хвостовую пунктуацию, которые могут прилипнуть к ссылке."""
+    return _INVISIBLE_URL_CHARS_RE.sub("", raw).rstrip(_URL_TRAILING_CHARS)
 
 
 def _single_instagram_reel_url(text: str) -> str | None:
     """Возвращает очищенную ссылку, если в тексте ровно одна ссылка на Instagram Reels."""
     matches = list(URL_RE.finditer(text))
-    if len(matches) != 1:
+    if not matches:
         return None
-    trimmed = matches[0].group(0).rstrip(".,;:!?)")
+    unique_urls: list[str] = []
+    for match in matches:
+        cleaned = _clean_url_token(match.group(0))
+        if cleaned and cleaned not in unique_urls:
+            unique_urls.append(cleaned)
+    if len(unique_urls) != 1:
+        return None
+    trimmed = unique_urls[0]
     built = build_url_variants(trimmed)
     if not built:
         return None
@@ -387,6 +401,13 @@ async def link_fixer_logic(update, context):
 
     user_name = html.escape(message.from_user.first_name or "")
     reel_url = _single_instagram_reel_url(text)
+    if reel_url is None and re.search(
+        r"instagram\.com/(?:reel|reels|tv)/", text, re.IGNORECASE
+    ):
+        logging.warning(
+            "LinkFixer: Reels не распознан как одиночная ссылка (ссылок: %d) — отправляю превью",
+            len(list(URL_RE.finditer(text))),
+        )
     if reel_url and await _send_instagram_reel_video(
         context, message, reel_url, text, user_name
     ):

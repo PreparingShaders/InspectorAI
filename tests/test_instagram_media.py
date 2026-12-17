@@ -9,9 +9,15 @@ import instagram_media
 
 
 def _fake_ytdlp(
-    monkeypatch, *, info=None, write=True, filename="reel.mp4", events=None
+    monkeypatch,
+    *,
+    info=None,
+    write=True,
+    filename="reel.mp4",
+    events=None,
+    fail_times=0,
 ):
-    captured = {}
+    captured = {"attempts": 0}
 
     class FakeYDL:
         def __init__(self, opts):
@@ -24,6 +30,9 @@ def _fake_ytdlp(
             return False
 
         def extract_info(self, url, download=True):
+            captured["attempts"] += 1
+            if captured["attempts"] <= fail_times:
+                raise RuntimeError("empty media response")
             if write:
                 dest = Path(captured["opts"]["outtmpl"].replace("%(ext)s", "mp4"))
                 if filename != dest.name:
@@ -64,6 +73,30 @@ def test_download_sync_picks_progressive_mp4(monkeypatch, tmp_path):
     assert "format_id!^=dash" in opts["format"]
     assert opts["max_filesize"] == 45 * 1024 * 1024
     assert opts["noplaylist"] is True
+
+
+def test_download_sync_retries_transient_failure(monkeypatch, tmp_path):
+    monkeypatch.setattr(instagram_media, "_sleep", lambda seconds: None)
+    captured = _fake_ytdlp(monkeypatch, fail_times=2)
+
+    media = instagram_media._download_sync(
+        "https://www.instagram.com/reel/ABC/", str(tmp_path)
+    )
+
+    assert captured["attempts"] == 3
+    assert Path(media["path"]).is_file()
+
+
+def test_download_sync_gives_up_after_max_attempts(monkeypatch, tmp_path):
+    monkeypatch.setattr(instagram_media, "_sleep", lambda seconds: None)
+    captured = _fake_ytdlp(monkeypatch, fail_times=10)
+
+    with pytest.raises(instagram_media.InstagramMediaError, match="empty media"):
+        instagram_media._download_sync(
+            "https://www.instagram.com/reel/ABC/", str(tmp_path)
+        )
+
+    assert captured["attempts"] == instagram_media.DEFAULT_MAX_ATTEMPTS
 
 
 def test_download_sync_reports_progress_percent(monkeypatch, tmp_path):
