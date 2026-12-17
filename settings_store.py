@@ -43,3 +43,10 @@ def save_setting(user_id: int, field: str, value: str | None) -> None:
             (int(user_id), value),
         )
         conn.commit()
+
+
+def delete_user_settings(user_id: int) -> None:
+    """Удаляет сохранённые настройки пользователя (выбранные модели)."""
+    with _connect() as conn:
+        conn.execute("DELETE FROM user_settings WHERE user_id = ?", (int(user_id),))
+        conn.commit()

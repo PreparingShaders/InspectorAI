@@ -12,6 +12,7 @@ from telegram.ext import (
     CallbackQueryHandler,
 )
 
+import access
 from llm_service import process_llm
 from nutrition import (
     calculate_nutrition_plan,
@@ -511,7 +512,7 @@ async def handle_nutrition_callback(update: Update, context: ContextTypes.DEFAUL
         await context.bot.send_message(
             chat_id=query.message.chat_id,
             text="Возвращаемся в главное меню!",
-            reply_markup=get_main_keyboard()
+            reply_markup=get_main_keyboard(is_admin=access.is_admin(query.from_user.id))
         )
     
     return True

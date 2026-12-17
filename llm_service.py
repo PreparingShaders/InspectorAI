@@ -20,6 +20,7 @@ from telegram.constants import MessageLimit
 from telegram.error import BadRequest, NetworkError, TimedOut
 
 import config
+import usage_limits
 from config import (
     GEMINI_API_KEY, OPEN_ROUTER_API_KEY, WORKER_URL, NUTRITION_MODELS,
     DEFAULT_OPENROUTER_MODELS, GEMINI_MODELS, API_TIMEOUT, CHECK_WORDS, TRIGGERS,
@@ -466,7 +467,61 @@ def _extract_search_term(query: str) -> str:
 
 async def process_llm(update, context, query, selected_model=None, selected_provider=None,
                       thread_id=None, mode="chat", image_data=None,
-                      suppress_direct_reply=False, system_prompt_override: str | None = None):
+                      suppress_direct_reply=False, system_prompt_override: str | None = None,
+                      kind: str | None = None, skip_cooldown: bool = False):
+    """Публичная обёртка: проверяет дневной лимит кредитов и списывает/возвращает их.
+
+    kind — тип запроса для тарификации (по умолчанию совпадает с mode:
+    chat=1, inspector=3, nutrition=3; для полного анализа/тренера передаётся явно).
+    """
+    user = getattr(update, "effective_user", None)
+    user_id = getattr(user, "id", None)
+    if not isinstance(user_id, int):
+        user_id = None
+
+    chat = getattr(update, "effective_chat", None)
+    chat_id = getattr(chat, "id", None)
+
+    ticket = None
+    if user_id is not None:
+        cost_kind = kind or mode or "chat"
+        try:
+            ticket = await usage_limits.begin(
+                user_id, cost_kind, chat_id=chat_id, skip_cooldown=skip_cooldown,
+            )
+        except usage_limits.UsageDenied as e:
+            await _safe_status_send(
+                context, chat_id=chat_id, text=str(e), message_thread_id=thread_id,
+            )
+            return (None, None) if suppress_direct_reply else ""
+
+    try:
+        result = await _process_llm_inner(
+            update, context, query, selected_model=selected_model,
+            selected_provider=selected_provider, thread_id=thread_id, mode=mode,
+            image_data=image_data, suppress_direct_reply=suppress_direct_reply,
+            system_prompt_override=system_prompt_override,
+        )
+    except Exception:
+        if ticket is not None:
+            await ticket.refund()
+        raise
+
+    if ticket is not None:
+        if suppress_direct_reply:
+            ok = bool(result and result[0])
+        else:
+            ok = bool(result)
+        if ok:
+            await ticket.commit()
+        else:
+            await ticket.refund()
+    return result
+
+
+async def _process_llm_inner(update, context, query, selected_model=None, selected_provider=None,
+                             thread_id=None, mode="chat", image_data=None,
+                             suppress_direct_reply=False, system_prompt_override: str | None = None):
     chat = update.effective_chat
     chat_id = chat.id
     chat_type = getattr(chat, "type", None)

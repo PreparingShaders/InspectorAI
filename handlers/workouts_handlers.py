@@ -1261,7 +1261,10 @@ async def analyze_exercise_progress(update: Update, context: ContextTypes.DEFAUL
     
     prompt = "\n".join(prompt_lines)
     
-    await process_llm(update, context, prompt, mode="chat", system_prompt_override=get_system_prompt_trainer())
+    await process_llm(
+        update, context, prompt, mode="chat",
+        system_prompt_override=get_system_prompt_trainer(), kind="trainer",
+    )
 
 add_workout_conversation_handler = ConversationHandler(
     entry_points=[CallbackQueryHandler(start_add_workout, pattern='^workouts_add$')],

@@ -1,6 +1,7 @@
 import asyncio
 import html
 import logging
+import math
 import re
 import time
 
@@ -12,7 +13,9 @@ from config import (
     AUTH_QUESTION, CHECK_WORDS, NUTRITION_TRIGGERS,
     GEMINI_MODELS, NUTRITION_MODELS, TRIGGERS
 )
+import access
 import llm_service
+import usage_limits
 from llm_service import process_llm, update_model_mappings
 from transcription import get_transcription_service
 from factcheck import handle_factcheck_callback
@@ -84,8 +87,10 @@ async def show_model_selection(update: Update, context: ContextTypes.DEFAULT_TYP
 async def handle_private(update: Update, context: ContextTypes.DEFAULT_TYPE, voice_text: str = None):
     user_id = update.effective_user.id
     message = update.message
-    if not message or user_id not in authorized_users:
-        await message.reply_text(AUTH_QUESTION)
+    if not message:
+        return
+    if user_id not in authorized_users:
+        await message.reply_text(access.auth_denied_text(user_id))
         return
 
     raw_text = voice_text or message.text or message.caption or ""
@@ -120,7 +125,8 @@ async def handle_private(update: Update, context: ContextTypes.DEFAULT_TYPE, voi
         await process_llm(
             update, context, final_prompt,
             selected_model=user_selected_model.get(user_id),
-            mode=mode
+            mode=mode,
+            skip_cooldown=bool(voice_text),
         )
 
 
@@ -153,7 +159,8 @@ async def handle_group(update: Update, context: ContextTypes.DEFAULT_TYPE, voice
             update, context, final_prompt,
             selected_model=user_selected_model.get(update.effective_user.id),
             mode=mode,
-            thread_id=message.message_thread_id
+            thread_id=message.message_thread_id,
+            skip_cooldown=bool(voice_text),
         )
 
 
@@ -224,7 +231,7 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     if not await _can_process_voice(update, context):
         if chat.type == "private" and user:
-            await message.reply_text(AUTH_QUESTION)
+            await message.reply_text(access.auth_denied_text(user.id))
         elif chat.type in ("group", "supergroup"):
             logger.info(
                 "Голосовое из чата %s (id=%s) пропущено: бот не администратор чата",
@@ -260,6 +267,24 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if await _is_duplicate_voice(getattr(media, "file_unique_id", str(media.file_id))):
         return
 
+    # Расшифровка тарифицируется отдельно: 1 кредит за каждую начатую минуту аудио.
+    user_id = getattr(user, "id", None) if user else None
+    ticket = None
+    if isinstance(user_id, int):
+        duration_credits = max(1, math.ceil((duration or 0) / 60.0))
+        try:
+            ticket = await usage_limits.begin(
+                user_id, "voice", credits=duration_credits, chat_id=chat.id,
+            )
+        except usage_limits.UsageDenied as e:
+            await message.reply_text(
+                str(e),
+                reply_to_message_id=message.message_id,
+                allow_sending_without_reply=True,
+                message_thread_id=message.message_thread_id,
+            )
+            return
+
     try:
         async with _voice_semaphore:
             tg_file = await context.bot.get_file(media.file_id)
@@ -268,6 +293,12 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception as e:
         logger.error("Ошибка обработки голосового: %s", e)
         result = None
+
+    if ticket is not None:
+        if result and result.original:
+            await ticket.commit()
+        else:
+            await ticket.refund()
 
     if not result or not result.original:
         await message.reply_text(

@@ -4,24 +4,26 @@ from telegram import Update
 from telegram.ext import ContextTypes
 
 from config import CHECK_WORDS, FINANCE_WORDS, NUTRITION_TRIGGERS, TRIGGERS
+import access
 
 
 def _join(items: list[str]) -> str:
     return ", ".join(f"<code>{html.escape(item)}</code>" for item in items)
 
 
-def build_help_text() -> str:
+def build_help_text(is_admin: bool = False) -> str:
     triggers = _join(TRIGGERS)
     check_words = _join(CHECK_WORDS)
     nutrition_triggers = _join(NUTRITION_TRIGGERS)
     finance_words = _join(FINANCE_WORDS)
 
-    return (
+    text = (
         "📖 <b>Справка по боту</b>\n\n"
 
         "🤖 <b>Общие команды</b>\n"
         "/start — показать главное меню\n"
         "/help — эта справка\n"
+        "/limit — остаток дневного лимита кредитов\n"
         "/model — выбрать модель ИИ\n"
         "/profile — настроить профиль (пол, возраст, рост, вес, активность, цель)\n"
         "/cancel — отменить текущее действие\n"
@@ -66,14 +68,26 @@ def build_help_text() -> str:
         "В группах бот отвечает на сообщения с триггером, а голосовые расшифровывает всегда.\n"
         "Модель для ответов и еды можно сменить командой /model."
     )
+    if is_admin:
+        text += (
+            "\n\n🛠 <b>Админ-панель</b>\n"
+            "/admin или кнопка «🛠 Админ-панель» — управление пользователями, ролями, "
+            "лимитами, блокировками и просмотр статистики кнопками.\n"
+            "Команды тоже работают: /users, /add, /remove, /block, /unblock, "
+            "/role, /setlimit, /stats."
+        )
+    return text
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     message = update.effective_message
     if not message:
         return
+    user = getattr(update, "effective_user", None)
+    user_id = getattr(user, "id", None)
+    is_admin = isinstance(user_id, int) and access.is_admin(user_id)
     await message.reply_text(
-        build_help_text(),
+        build_help_text(is_admin=is_admin),
         parse_mode="HTML",
         message_thread_id=getattr(message, "message_thread_id", None),
     )

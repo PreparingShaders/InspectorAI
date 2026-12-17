@@ -6,10 +6,12 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from config import ALLOWED_USER_IDS
+import access
 from settings_store import load_all_settings
 
 # Global state for the application
-authorized_users = set(ALLOWED_USER_IDS)
+# Живой set активных пользователей из access.db (стартовые админы — ALLOWED_USER_IDS).
+authorized_users = access.init(ALLOWED_USER_IDS)
 user_selected_model = {}
 user_selected_nutrition_model = {}
 user_selected_provider = {}

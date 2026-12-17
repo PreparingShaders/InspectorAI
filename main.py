@@ -1,4 +1,15 @@
 #main
+import os
+from pathlib import Path
+
+# На рабочих машинах с Kaspersky Traffic Security TLS-трафик подменяется корпоративным
+# сертификатом. Если рядом лежит собранный CA-bundle (certifi + корневой сертификат
+# Kaspersky), подключаем его до создания HTTP-клиентов (httpx/openai/requests/PTB).
+_ca_bundle = Path(__file__).resolve().parent / "certs" / "ca-bundle.pem"
+if _ca_bundle.is_file():
+    os.environ.setdefault("SSL_CERT_FILE", str(_ca_bundle))
+    os.environ.setdefault("REQUESTS_CA_BUNDLE", str(_ca_bundle))
+
 import warnings
 warnings.filterwarnings("ignore", category=UserWarning, module='telegram.ext')
 
@@ -43,6 +54,22 @@ from concurrency import PerChatUpdateProcessor
 from backup import make_backups
 from handlers.state import load_user_settings
 from handlers.common_handlers import hide_menu
+from handlers.admin_handlers import (
+    admin_add_command,
+    admin_block_command,
+    admin_callback,
+    admin_input_handler,
+    admin_panel_button,
+    admin_panel_command,
+    admin_pending_input_filter,
+    admin_remove_command,
+    admin_role_command,
+    admin_setlimit_command,
+    admin_stats_command,
+    admin_unblock_command,
+    admin_users_command,
+    limit_command,
+)
 
 # Настройка логгирования
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -76,6 +103,8 @@ async def post_init(application):
             BotCommand("model", "Выбрать модель ИИ"),
             BotCommand("profile", "Настроить профиль питания"),
             BotCommand("cancel", "Отменить текущее действие"),
+            BotCommand("limit", "Остаток дневного лимита"),
+            BotCommand("admin", "Админ-панель"),
         ])
     except Exception as e:
         logging.warning("Не удалось установить меню команд: %s", e)
@@ -128,7 +157,27 @@ def main():
     # Старые команды для обратной совместимости
     app.add_handler(CommandHandler("model", show_model_selection))
 
+    # 2.1. Лимиты и админ-панель
+    app.add_handler(CommandHandler("limit", limit_command))
+    app.add_handler(CommandHandler("admin", admin_panel_command))
+    app.add_handler(CommandHandler("users", admin_users_command))
+    app.add_handler(CommandHandler("add", admin_add_command))
+    app.add_handler(CommandHandler("remove", admin_remove_command))
+    app.add_handler(CommandHandler("block", admin_block_command))
+    app.add_handler(CommandHandler("unblock", admin_unblock_command))
+    app.add_handler(CommandHandler("role", admin_role_command))
+    app.add_handler(CommandHandler("setlimit", admin_setlimit_command))
+    app.add_handler(CommandHandler("stats", admin_stats_command))
+
     # 3. Обработчики сообщений
+    # Админ-панель: кнопка на клавиатуре, ввод текста после «Добавить»/«Лимит»,
+    # инлайн-кнопки (adm:...). Должны идти раньше общих обработчиков.
+    app.add_handler(MessageHandler(filters.Regex(r"^🛠 Админ-панель$"), admin_panel_button))
+    app.add_handler(MessageHandler(
+        filters.ChatType.PRIVATE & ~filters.COMMAND & admin_pending_input_filter,
+        admin_input_handler,
+    ))
+    app.add_handler(CallbackQueryHandler(admin_callback, pattern=r"^adm:"))
     app.add_handler(CallbackQueryHandler(callback_handler))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice))
     app.add_handler(MessageHandler(
