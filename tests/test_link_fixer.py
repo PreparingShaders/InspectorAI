@@ -34,6 +34,18 @@ def test_single_instagram_reel_url_detection():
     ) is None
 
 
+def test_single_instagram_reel_url_handles_duplicates_and_invisible_chars():
+    url = "https://www.instagram.com/reel/Dg8X35Gq3VH/?igsh=abc"
+    duplicate = f"{url}\n{url}"
+    assert utils._single_instagram_reel_url(duplicate) == (
+        "https://www.instagram.com/reel/Dg8X35Gq3VH/"
+    )
+    with_invisible = f"\u200b{url}\u200b"
+    assert utils._single_instagram_reel_url(with_invisible) == (
+        "https://www.instagram.com/reel/Dg8X35Gq3VH/"
+    )
+
+
 @pytest.mark.asyncio
 async def test_instagram_reel_sends_native_video(tmp_path, monkeypatch):
     utils._linkfix_store.clear()
