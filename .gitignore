@@ -1,15 +1,21 @@
-.idea/
+# Окружение и кэши
 .venv/
+venv/
 __pycache__/
 *.pyc
-.DS_Store
+.pytest_cache/
+.ruff_cache/
 .idea/
-.idea/
-.venv/
-__pycache__/
-*.pyc
 .DS_Store
+
+# Секреты и локальные данные
 .env
-finance_db.json
-nutrition.db
 *.db
+*.db-wal
+*.db-shm
+finance_db.json
+backups/
+certs/
+
+
+

@@ -1,24 +1,38 @@
+import asyncio
 import html
+import logging
+import math
 import re
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+import time
+
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardRemove
 from telegram.ext import ContextTypes
 
+import config
 from config import (
-    AUTH_QUESTION, CHECK_WORDS, NUTRITION_TRIGGERS,
+    CHECK_WORDS, NUTRITION_TRIGGERS,
     GEMINI_MODELS, NUTRITION_MODELS, TRIGGERS
 )
-from llm_service import (
-    process_llm, update_model_mappings, current_free_or_models
-)
-from utils import handle_voice_transcription, get_model_short_name
+import access
+import llm_service
+import usage_limits
+from llm_service import process_llm, update_model_mappings
+from transcription import get_transcription_service
+from factcheck import handle_factcheck_callback
+from settings_store import save_setting
+from utils import get_model_short_name, handle_linkfix_callback
 from handlers.state import (
     authorized_users, user_selected_model, user_selected_nutrition_model, user_selected_provider
 )
 from handlers.finance_handlers import handle_group_finance, handle_finance_callback
 from handlers.nutrition_handlers import handle_nutrition_photo, confirm_meal_callback, handle_nutrition_callback
 from handlers.workouts_handlers import handle_workouts_callback # Новый импорт
-from telegram import Update, ReplyKeyboardRemove
-from telegram.ext import ContextTypes
+
+logger = logging.getLogger(__name__)
+
+_voice_semaphore = asyncio.Semaphore(max(1, config.MAX_CONCURRENT_TRANSCRIPTIONS))
+_recent_voice_ids: dict[str, float] = {}
+_voice_dedup_lock = asyncio.Lock()
 
 
 async def hide_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -32,10 +46,10 @@ async def hide_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def show_model_selection(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     if user_id not in authorized_users:
-        await update.effective_message.reply_text(AUTH_QUESTION)
+        await update.effective_message.reply_text(access.auth_denied_text(user_id))
         return
 
-    update_model_mappings()
+    await asyncio.to_thread(update_model_mappings)
     keyboard = []
 
     def create_buttons(models, prefix, start_idx, selected_model_dict):
@@ -50,8 +64,9 @@ async def show_model_selection(update: Update, context: ContextTypes.DEFAULT_TYP
         return [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
 
     keyboard.append([InlineKeyboardButton("💬 Модели для общения:", callback_data="dummy")])
-    keyboard.extend(create_buttons(current_free_or_models, "o", 100, user_selected_model))
+    # Сначала провайдер по умолчанию — Google Gemini, затем бесплатные OpenRouter.
     keyboard.extend(create_buttons(GEMINI_MODELS, "g", 0, user_selected_model))
+    keyboard.extend(create_buttons(llm_service.current_free_or_models, "o", 100, user_selected_model))
     
     keyboard.append([InlineKeyboardButton("──────────────", callback_data="dummy")])
     
@@ -72,8 +87,10 @@ async def show_model_selection(update: Update, context: ContextTypes.DEFAULT_TYP
 async def handle_private(update: Update, context: ContextTypes.DEFAULT_TYPE, voice_text: str = None):
     user_id = update.effective_user.id
     message = update.message
-    if not message or user_id not in authorized_users:
-        await message.reply_text(AUTH_QUESTION)
+    if not message:
+        return
+    if user_id not in authorized_users:
+        await message.reply_text(access.auth_denied_text(user_id))
         return
 
     raw_text = voice_text or message.text or message.caption or ""
@@ -108,13 +125,19 @@ async def handle_private(update: Update, context: ContextTypes.DEFAULT_TYPE, voi
         await process_llm(
             update, context, final_prompt,
             selected_model=user_selected_model.get(user_id),
-            mode=mode
+            mode=mode,
+            skip_cooldown=bool(voice_text),
         )
 
 
 async def handle_group(update: Update, context: ContextTypes.DEFAULT_TYPE, voice_text: str = None):
     message = update.message
     if not message: return
+    user = update.effective_user
+    # В группах бот открыт для всех, но заблокированные/удалённые/очищенные
+    # пользователи игнорируются (обычные регистрируются автоматически).
+    if user is None or user.id not in authorized_users:
+        return
     
     raw_text = voice_text or message.text or message.caption or ""
     
@@ -141,35 +164,206 @@ async def handle_group(update: Update, context: ContextTypes.DEFAULT_TYPE, voice
             update, context, final_prompt,
             selected_model=user_selected_model.get(update.effective_user.id),
             mode=mode,
-            thread_id=message.message_thread_id
+            thread_id=message.message_thread_id,
+            skip_cooldown=bool(voice_text),
         )
 
 
+_bot_admin_cache: dict[int, tuple[bool, float]] = {}
+_ADMIN_CACHE_TTL = 300.0
+_NOT_ADMIN_CACHE_TTL = 60.0
+
+
+async def _is_bot_admin(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> bool:
+    """Проверяет, что бот — администратор/владелец чата (с кешем)."""
+    now = time.time()
+    cached = _bot_admin_cache.get(chat_id)
+    if cached:
+        cached_ok, cached_at = cached
+        ttl = _ADMIN_CACHE_TTL if cached_ok else _NOT_ADMIN_CACHE_TTL
+        if now - cached_at < ttl:
+            return cached_ok
+    try:
+        bot = context.bot
+        bot_id = getattr(bot, "id", None)
+        if bot_id is None:
+            me = await bot.get_me()
+            bot_id = getattr(me, "id", None)
+        member = await bot.get_chat_member(chat_id, bot_id)
+        status = getattr(member, "status", None)
+        status_value = getattr(status, "value", status)
+        is_admin = str(status_value).lower() in ("administrator", "creator", "owner")
+    except Exception as e:
+        logger.warning("Не удалось проверить права бота в чате %s: %s", chat_id, e)
+        is_admin = False
+    _bot_admin_cache[chat_id] = (is_admin, now)
+    return is_admin
+
+
+async def _can_process_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    chat = update.effective_chat
+    user = update.effective_user
+    if user is None or user.id not in authorized_users:
+        return False
+    if chat.type == "private":
+        return True
+    # В группах доступ определяется автоматически: бот должен быть админом.
+    # ALLOWED_GROUP_IDS можно указать вручную как исключение/принудительное разрешение.
+    if chat.id in config.ALLOWED_GROUP_IDS:
+        return True
+    return await _is_bot_admin(context, chat.id)
+
+
+async def _is_duplicate_voice(file_unique_id: str) -> bool:
+    now = time.time()
+    async with _voice_dedup_lock:
+        for fid in [k for k, ts in _recent_voice_ids.items() if now - ts > 120]:
+            _recent_voice_ids.pop(fid, None)
+        if file_unique_id in _recent_voice_ids:
+            return True
+        _recent_voice_ids[file_unique_id] = now
+        return False
+
+
 async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Голосовые и аудио: качаем в память, транскрибируем и отвечаем реплаем."""
     message = update.message
-    if not message or not message.voice: return
-    
-    user_id = update.effective_user.id
-    if user_id not in authorized_users:
-        await message.reply_text(AUTH_QUESTION)
+    if not message:
+        return
+    media = message.voice or message.audio
+    if not media:
         return
 
-    text = await handle_voice_transcription(message)
-    if text:
-        await message.reply_text(f"🎤 <b>Распознано:</b>\n<i>{html.escape(text)}</i>", parse_mode="HTML")
-        if update.effective_chat.type in ["group", "supergroup"]:
-            await handle_group(update, context, voice_text=text)
+    chat = update.effective_chat
+    user = update.effective_user
+    if not await _can_process_voice(update, context):
+        if chat.type == "private" and user:
+            await message.reply_text(access.auth_denied_text(user.id))
+        elif chat.type in ("group", "supergroup"):
+            if user is not None and not access.is_authorized(user.id):
+                logger.info(
+                    "Голосовое от пользователя id=%s в чате %s пропущено: нет доступа",
+                    user.id, chat.id,
+                )
+            else:
+                logger.info(
+                    "Голосовое из чата %s (id=%s) пропущено: бот не администратор чата",
+                    getattr(chat, "title", "?"), chat.id,
+                )
+        return
+
+    duration = getattr(media, "duration", 0) or 0
+    if duration > config.MAX_VOICE_DURATION:
+        await message.reply_text(
+            f"🎤 Слишком длинное аудио: {int(duration)} сек. Лимит — {config.MAX_VOICE_DURATION} сек.",
+            reply_to_message_id=message.message_id,
+            allow_sending_without_reply=True,
+            message_thread_id=message.message_thread_id,
+        )
+        return
+
+    file_size = getattr(media, "file_size", 0) or 0
+    if file_size > config.MAX_AUDIO_BYTES:
+        await message.reply_text(
+            "🎤 Файл слишком большой для расшифровки.",
+            reply_to_message_id=message.message_id,
+            allow_sending_without_reply=True,
+            message_thread_id=message.message_thread_id,
+        )
+        return
+
+    if message.voice:
+        mime_type = "audio/ogg"
+    else:
+        mime_type = getattr(media, "mime_type", None) or "audio/mpeg"
+
+    if await _is_duplicate_voice(getattr(media, "file_unique_id", str(media.file_id))):
+        return
+
+    # Расшифровка тарифицируется отдельно: 1 кредит за каждую начатую минуту аудио.
+    user_id = getattr(user, "id", None) if user else None
+    ticket = None
+    if isinstance(user_id, int):
+        duration_credits = max(1, math.ceil((duration or 0) / 60.0))
+        try:
+            ticket = await usage_limits.begin(
+                user_id, "voice", credits=duration_credits, chat_id=chat.id,
+            )
+        except usage_limits.UsageDenied as e:
+            await message.reply_text(
+                str(e),
+                reply_to_message_id=message.message_id,
+                allow_sending_without_reply=True,
+                message_thread_id=message.message_thread_id,
+            )
+            return
+
+    try:
+        async with _voice_semaphore:
+            tg_file = await context.bot.get_file(media.file_id)
+            audio_bytes = bytes(await tg_file.download_as_bytearray())
+            result = await get_transcription_service().transcribe(audio_bytes, mime_type)
+    except Exception as e:
+        logger.error("Ошибка обработки голосового: %s", e)
+        result = None
+
+    if ticket is not None:
+        if result and result.original:
+            await ticket.commit()
         else:
-            await handle_private(update, context, voice_text=text)
+            await ticket.refund()
+
+    if not result or not result.original:
+        await message.reply_text(
+            "😔 Не удалось распознать аудио.",
+            reply_to_message_id=message.message_id,
+            allow_sending_without_reply=True,
+            message_thread_id=message.message_thread_id,
+        )
+        return
+
+    header_parts = ["<b>Расшифровка</b>"]
+    if chat.type != "private" and user and user.first_name:
+        header_parts.append(html.escape(user.first_name))
+    if result.model:
+        header_parts.append(f"<code>{html.escape(result.model)}</code>")
+    parts = [
+        " · ".join(header_parts),
+        f"🎤 <blockquote>{html.escape(result.original)}</blockquote>",
+    ]
+    if result.translation:
+        parts.append(f"🌐 {html.escape(result.translation)}")
+
+    await message.reply_text(
+        "\n".join(parts),
+        parse_mode="HTML",
+        reply_to_message_id=message.message_id,
+        allow_sending_without_reply=True,
+        message_thread_id=message.message_thread_id,
+    )
+
+    if chat.type in ("group", "supergroup"):
+        await handle_group(update, context, voice_text=result.original)
+    else:
+        await handle_private(update, context, voice_text=result.original)
 
 
 async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     data = query.data
+
+    if data and data.startswith("lfx:"):
+        await handle_linkfix_callback(update, context)
+        return
+
+    if data and data.startswith(("fcs:", "fch:")):
+        await handle_factcheck_callback(update, context)
+        return
+
     user_id = query.from_user.id
 
     if user_id not in authorized_users:
-        await query.answer(text=AUTH_QUESTION, show_alert=True)
+        await query.answer(text=access.auth_denied_text(user_id), show_alert=True)
         return
     
     await query.answer()
@@ -193,10 +387,13 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if action == "auto_chat":
             user_selected_model.pop(user_id, None)
             user_selected_provider.pop(user_id, None)
+            save_setting(user_id, "selected_model", None)
+            save_setting(user_id, "selected_provider", None)
             await query.edit_message_text("🤖 Автовыбор для чата включен.")
             return
         if action == "auto_nutrition":
             user_selected_nutrition_model.pop(user_id, None)
+            save_setting(user_id, "selected_nutrition_model", None)
             await query.edit_message_text("🥗 Автовыбор для еды включен.")
             return
 
@@ -210,7 +407,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             model_dict = user_selected_model
             name_prefix = "💬"
         elif prov_code == 'o':
-            model_path = current_free_or_models[idx - 100]
+            model_path = llm_service.current_free_or_models[idx - 100]
             provider = "openrouter"
             model_dict = user_selected_model
             name_prefix = "💬"
@@ -222,8 +419,11 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         if model_path and model_dict is not None:
             model_dict[user_id] = model_path
+            setting_field = "selected_nutrition_model" if prov_code == 'n' else "selected_model"
+            save_setting(user_id, setting_field, model_path)
             if prov_code in ['g', 'o']:
                  user_selected_provider[user_id] = provider
+                 save_setting(user_id, "selected_provider", provider)
             name = get_model_short_name(model_path, provider)
             await query.edit_message_text(f"{name_prefix} Выбрана модель: <b>{html.escape(name)}</b>", parse_mode="HTML")
     

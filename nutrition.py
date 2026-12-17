@@ -5,14 +5,17 @@ from datetime import datetime, date, timedelta
 from collections import defaultdict
 import pytz
 
+from paths import NUTRITION_DB
+
 # --- Настройки Базы Данных ---
-DB_NAME = "nutrition.db"
+DB_NAME = NUTRITION_DB
 MOSCOW_TZ = pytz.timezone('Europe/Moscow')
 
 def get_db_connection():
     """Создает и возвращает соединение с БД. Позволяет обращаться к колонкам по имени."""
     conn = sqlite3.connect(DB_NAME)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
     return conn
 
 def init_db():
@@ -168,37 +171,6 @@ def get_adjusted_target(user_id: int, on_date: date = None) -> dict:
         logging.error(f"Ошибка при получении скорректированной цели для {user_id}: {e}")
         return None
 
-def get_remaining_macros(user_id: int) -> dict:
-    # ... (код без изменений)
-    todays_target = get_adjusted_target(user_id, on_date=get_now_in_moscow().date())
-    if not todays_target: return None 
-    todays_summary = get_daily_summary(user_id, on_date=get_now_in_moscow().date())
-    return {
-        'remaining_calories': todays_target['target_calories'] - todays_summary['total_calories'],
-        'remaining_proteins': todays_target['target_proteins'] - todays_summary['total_proteins'],
-        'remaining_fats': todays_target['target_fats'] - todays_summary['total_fats'],
-        'remaining_carbs': todays_target['target_carbs'] - todays_summary['total_carbs']
-    }
-
-def apply_cheat_meal_plan(user_id: int, cheat_meal_data: dict):
-    """
-    FIXED: Читмил теперь просто добавляется в лог, без изменения дневной нормы.
-    """
-    if not cheat_meal_data: return
-    try:
-        with get_db_connection() as conn:
-            log_query = "INSERT INTO food_logs (user_id, timestamp, calories, proteins, fats, carbs, description) VALUES (?, ?, ?, ?, ?, ?, ?)"
-            log_params = (
-                user_id, get_now_in_moscow(), cheat_meal_data['calories'], cheat_meal_data['proteins'],
-                cheat_meal_data['fats'], cheat_meal_data['carbs'],
-                cheat_meal_data.get('description', 'Читмил')
-            )
-            conn.execute(log_query, log_params)
-            conn.commit()
-        logging.info(f"Читмил для {user_id} успешно записан в лог.")
-    except sqlite3.Error as e:
-        logging.error(f"Ошибка при записи читмила для {user_id}: {e}")
-
 def get_historical_summary(user_id: int, days: int = 7) -> dict:
     """UPDATED: Использует время MSK."""
     summaries = defaultdict(lambda: {'calories': 0, 'proteins': 0, 'fats': 0, 'carbs': 0})
@@ -228,4 +200,4 @@ def get_historical_summary(user_id: int, days: int = 7) -> dict:
 if __name__ == '__main__':
     logging.basicConfig(level=logging.INFO)
     init_db()
-    print("Файл nutrition.py выполнен. База данных должна быть готова.")
+    logging.info("Файл nutrition.py выполнен. База данных готова.")

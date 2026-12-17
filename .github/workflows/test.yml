@@ -8,36 +8,23 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
 
       - name: Set up Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: '3.12'
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          # Устанавливаем из твоего файла
-          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
-          # На всякий случай доставляем базу для тестов
-          pip install pytest pytest-mock pytest-asyncio
-
-      - name: Diagnostic (Check files)
-        run: |
-          echo "Current directory: $(pwd)"
-          echo "Listing files recursively:"
-          ls -R
+          pip install -r requirements-dev.txt
 
       - name: Run tests
         env:
-          PYTHONPATH: .
-          # Подсовываем фейковые ключи, чтобы OpenAI/Gemini не ругались при старте
-          OPENAI_API_KEY: "sk-fake-123"
-          GEMINI_API_KEY: "fake-gemini-123"
-          TELEGRAM_TOKEN: "123:abc"
+          InspectorGPT: "123456:TEST_TOKEN"
+          GEMINI_API_KEY: "test-gemini-key"
+          OPEN_ROUTER_API_KEY: "test-openrouter-key"
+          ALLOWED_GROUP_IDS: ""
         run: |
-          # Добавляем текущую папку в PYTHONPATH, чтобы тесты видели модули
-          export PYTHONPATH=$PYTHONPATH:.
-          # Просто запускаем pytest (он сам найдет папку tests в корне)
-          python -m pytest
+          python -m pytest -q

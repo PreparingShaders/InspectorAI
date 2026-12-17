@@ -12,18 +12,17 @@ from telegram.ext import (
     CallbackQueryHandler,
 )
 
+import access
 from llm_service import process_llm
 from nutrition import (
     calculate_nutrition_plan,
     update_user_profile,
     get_user_profile,
     get_daily_summary,
-    get_remaining_macros,
     get_adjusted_target,
     get_historical_summary,
     add_food_log,
 )
-from config import AUTH_QUESTION
 from .state import (
     authorized_users, user_selected_model, user_selected_nutrition_model
 )
@@ -50,7 +49,7 @@ def get_nutrition_inline_keyboard() -> InlineKeyboardMarkup:
 async def show_nutrition_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     if user_id not in authorized_users:
-        await update.effective_message.reply_text(AUTH_QUESTION)
+        await update.effective_message.reply_text(access.auth_denied_text(user_id))
         return
     
     text = "<b>🥗 Меню Нутрициолога:</b>"
@@ -84,7 +83,7 @@ def _calculate_average_nutrition(historical_data: dict) -> dict:
 async def show_nutrition_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     if user_id not in authorized_users:
-        await update.effective_message.reply_text(AUTH_QUESTION)
+        await update.effective_message.reply_text(access.auth_denied_text(user_id))
         return
     profile = get_user_profile(user_id)
     if not profile:
@@ -121,7 +120,7 @@ async def show_nutrition_stats(update: Update, context: ContextTypes.DEFAULT_TYP
 async def get_recipe_suggestion(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     if user_id not in authorized_users:
-        await update.effective_message.reply_text(AUTH_QUESTION)
+        await update.effective_message.reply_text(access.auth_denied_text(user_id))
         return
 
     profile = get_user_profile(user_id)
@@ -186,7 +185,7 @@ async def get_recipe_suggestion(update: Update, context: ContextTypes.DEFAULT_TY
 async def profile_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     user_id = update.effective_user.id
     if user_id not in authorized_users:
-        await update.effective_message.reply_text(AUTH_QUESTION)
+        await update.effective_message.reply_text(access.auth_denied_text(user_id))
         return ConversationHandler.END
     if update.callback_query:
         await update.callback_query.answer()
@@ -369,7 +368,7 @@ def get_dynamic_status_text(consumed: int, target: int, nutrient_type: str) -> s
 async def show_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     if user_id not in authorized_users:
-        await update.effective_message.reply_text(AUTH_QUESTION)
+        await update.effective_message.reply_text(access.auth_denied_text(user_id))
         return
 
     target = get_adjusted_target(user_id)
@@ -512,7 +511,10 @@ async def handle_nutrition_callback(update: Update, context: ContextTypes.DEFAUL
         await context.bot.send_message(
             chat_id=query.message.chat_id,
             text="Возвращаемся в главное меню!",
-            reply_markup=get_main_keyboard()
+            reply_markup=get_main_keyboard(
+                is_admin=access.is_admin(query.from_user.id),
+                is_pro=access.is_pro(query.from_user.id),
+            )
         )
     
     return True

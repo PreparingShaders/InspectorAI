@@ -11,9 +11,10 @@ from telegram.ext import (
     filters,
 )
 
+import access
 from full_stat_analyzer import get_data_for_full_analysis, _calculate_bmr
 from llm_service import process_llm
-from config import SYSTEM_PROMPT_FULL_ANALYSIS
+from config import get_system_prompt_full_analysis
 from handlers.state import authorized_users, user_selected_model
 from handlers.base import get_main_keyboard
 from nutrition import get_user_profile, update_user_profile, calculate_nutrition_plan
@@ -58,7 +59,7 @@ def _clear_user_data_for_analysis(context: ContextTypes.DEFAULT_TYPE):
 async def start_full_stat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     user_id = update.effective_user.id
     if user_id not in authorized_users:
-        await update.effective_message.reply_text("Эта функция доступна только авторизованным пользователям.")
+        await update.effective_message.reply_text(access.auth_denied_text(user_id))
         return ConversationHandler.END
 
     context.user_data["full_analysis_extra"] = {}
@@ -185,7 +186,13 @@ async def process_analysis(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         analysis_data["user_additional_data"] = context.user_data.get("full_analysis_extra", {})
 
         if not analysis_data.get('nutrition_summary') and not analysis_data.get('workout_summary', {}).get('progression_analysis'):
-            await context.bot.send_message(user_id, "Недостаточно данных для анализа.", reply_markup=get_main_keyboard())
+            await context.bot.send_message(
+                user_id, "Недостаточно данных для анализа.",
+                reply_markup=get_main_keyboard(
+                    is_admin=access.is_admin(user_id),
+                    is_pro=access.is_pro(user_id),
+                ),
+            )
             return ConversationHandler.END
 
         prompt = f"""
@@ -219,17 +226,30 @@ async def process_analysis(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             update, context, prompt,
             selected_model=user_selected_model.get(user_id),
             mode="chat",
-            system_prompt_override=SYSTEM_PROMPT_FULL_ANALYSIS
+            system_prompt_override=get_system_prompt_full_analysis(),
+            kind="full_analysis",
         )
     except Exception as e:
         logging.error(f"Ошибка при создании полного анализа для user_id {user_id}: {e}", exc_info=True)
-        await context.bot.send_message(user_id, "Произошла ошибка при подготовке анализа.", reply_markup=get_main_keyboard())
+        await context.bot.send_message(
+            user_id, "Произошла ошибка при подготовке анализа.",
+            reply_markup=get_main_keyboard(
+                is_admin=access.is_admin(user_id),
+                is_pro=access.is_pro(user_id),
+            ),
+        )
     finally:
         _clear_user_data_for_analysis(context) # Используем вспомогательную функцию
     return ConversationHandler.END
 
 async def cancel_analysis(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    await update.effective_message.reply_text("Анализ отменен.", reply_markup=get_main_keyboard())
+    user = getattr(update, "effective_user", None)
+    is_admin = bool(user and access.is_admin(user.id))
+    is_pro = bool(user and access.is_pro(user.id))
+    await update.effective_message.reply_text(
+        "Анализ отменен.",
+        reply_markup=get_main_keyboard(is_admin=is_admin, is_pro=is_pro)
+    )
     _clear_user_data_for_analysis(context) # Используем вспомогательную функцию
     return ConversationHandler.END
 

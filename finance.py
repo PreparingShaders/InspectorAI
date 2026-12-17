@@ -1,138 +1,615 @@
-#finance.py
+# finance.py
+"""
+Общий журнал расходов и долгов (append-only ledger) на SQLite.
+
+- Все суммы хранятся в целых копейках (целое число), чтобы избежать ошибок float.
+- Балансы (кто кому должен) вычисляются из журнала транзакций.
+- Данные привязаны к chat_id.
+- Черновики диалогов хранятся в БД с TTL и защищены токеном.
+"""
+from __future__ import annotations
+
+import html
 import json
-import os
 import logging
+import os
+import re
+import secrets
+import sqlite3
+import time
+from datetime import datetime
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
 
-DB_FILE = "finance_db.json"
+from paths import FINANCE_DB, FINANCE_LEGACY_JSON
+
+DB_FILE = FINANCE_DB
+LEGACY_JSON = FINANCE_LEGACY_JSON
+LEGACY_CHAT_ID = os.getenv("LEGACY_FINANCE_CHAT_ID", "legacy")
+DRAFT_TTL_SECONDS = 900
+MAX_AMOUNT_KOPECKS = 10**13  # 100 млрд рублей — защита от абсурдных сумм
 
 
-def load_db():
-    if not os.path.exists(DB_FILE):
-        return {}
+def _connect() -> sqlite3.Connection:
+    Path(DB_FILE).parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(DB_FILE, timeout=15.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA journal_mode = WAL")
+    return conn
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS users (
+    chat_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (chat_id, user_id)
+);
+CREATE TABLE IF NOT EXISTS transactions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    actor_id TEXT NOT NULL,
+    type TEXT NOT NULL CHECK(type IN ('expense', 'settlement', 'adjustment', 'reversal')),
+    amount INTEGER NOT NULL CHECK(amount > 0),
+    counterparty_id TEXT,
+    description TEXT,
+    source_message_id INTEGER,
+    reverses_id INTEGER,
+    idempotency_key TEXT UNIQUE
+);
+CREATE TABLE IF NOT EXISTS expense_shares (
+    transaction_id INTEGER NOT NULL,
+    user_id TEXT NOT NULL,
+    share INTEGER NOT NULL CHECK(share >= 0),
+    PRIMARY KEY (transaction_id, user_id),
+    FOREIGN KEY (transaction_id) REFERENCES transactions(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS drafts (
+    token TEXT PRIMARY KEY,
+    chat_id TEXT NOT NULL,
+    owner_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    amount_kopecks INTEGER,
+    participants TEXT NOT NULL DEFAULT '[]',
+    creditor_id TEXT,
+    created_at REAL NOT NULL,
+    expires_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tx_chat ON transactions(chat_id, id);
+"""
+
+
+def _now_iso() -> str:
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def _ensure_db() -> None:
+    with _connect() as conn:
+        conn.executescript(SCHEMA)
+        conn.commit()
+    _migrate_legacy_if_needed()
+
+
+def init_db() -> None:
+    """Инициализирует схему и при необходимости переносит старый JSON."""
+    _ensure_db()
+
+
+def _migrate_legacy_if_needed() -> None:
+    if not LEGACY_JSON or not os.path.exists(LEGACY_JSON):
+        return
     try:
-        with open(DB_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
+        with _connect() as conn:
+            row = conn.execute(
+                "SELECT value FROM meta WHERE key = 'legacy_migrated'"
+            ).fetchone()
+            if row:
+                return
+            with open(LEGACY_JSON, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                data = {}
+            now = _now_iso()
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute(
+                "SELECT value FROM meta WHERE key = 'legacy_migrated'"
+            ).fetchone():
+                conn.rollback()
+                return
+            for uid, info in data.items():
+                name = info.get("name") or str(uid)
+                conn.execute(
+                    """INSERT INTO users (chat_id, user_id, name, updated_at)
+                       VALUES (?, ?, ?, ?)
+                       ON CONFLICT(chat_id, user_id) DO UPDATE SET name = excluded.name, updated_at = excluded.updated_at""",
+                    (LEGACY_CHAT_ID, str(uid), str(name), now),
+                )
+            for debtor_id, info in data.items():
+                for creditor_id, amount in (info.get("debts") or {}).items():
+                    try:
+                        kop = int((Decimal(str(amount)) * 100).quantize(Decimal("1")))
+                    except (InvalidOperation, ValueError):
+                        continue
+                    if kop <= 0:
+                        continue
+                    conn.execute(
+                        """INSERT INTO transactions
+                           (chat_id, created_at, actor_id, type, amount, counterparty_id, description)
+                           VALUES (?, ?, ?, 'adjustment', ?, ?, ?)""",
+                        (LEGACY_CHAT_ID, now, str(debtor_id), kop, str(creditor_id),
+                         "Перенос из finance_db.json"),
+                    )
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('legacy_migrated', ?)",
+                (now,),
+            )
+            conn.commit()
+            logging.info("Финансы: старый finance_db.json перенесён в SQLite (chat_id=%s).", LEGACY_CHAT_ID)
     except Exception as e:
-        logging.error(f"Ошибка загрузки БД: {e}")
-        return {}
+        logging.error("Финансы: не удалось перенести legacy JSON: %s", e)
 
 
-def save_db(data):
-    with open(DB_FILE, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=4)
+# ─── Деньги ──────────────────────────────────────────────
+
+def rubles_to_kopecks(amount) -> int:
+    try:
+        value = Decimal(str(amount).replace(",", ".")).quantize(Decimal("0.01"))
+    except (InvalidOperation, ValueError, AttributeError) as e:
+        raise ValueError("Некорректная сумма.") from e
+    kop = int(value * 100)
+    if kop <= 0:
+        raise ValueError("Сумма должна быть больше нуля.")
+    if kop > MAX_AMOUNT_KOPECKS:
+        raise ValueError("Слишком большая сумма.")
+    return kop
 
 
-def register_user(user_id, name):
-    """Добавляет пользователя в базу, если его там нет"""
-    db = load_db()
-    uid = str(user_id)
-    if uid not in db:
-        db[uid] = {
-            "name": name,
-            "debts": {}  # Кому этот юзер должен: {"id_друга": сумма}
-        }
-        save_db(db)
-    return db
+def parse_amount(text: str) -> int | None:
+    """Находит первое число в тексте и возвращает сумму в копейках."""
+    match = re.search(r"(\d+(?:[.,]\d{1,2})?)", text or "")
+    if not match:
+        return None
+    try:
+        return rubles_to_kopecks(match.group(1))
+    except ValueError:
+        return None
 
 
-def apply_expense(payer_id, participant_ids, total_amount):
-    """
-    Распределяет сумму чека между участниками.
-    payer_id: кто платил (int/str)
-    participant_ids: список тех, за кого платили (list of str)
-    total_amount: общая сумма чека (float)
-    """
-    db = load_db()
-    payer_id = str(payer_id)
+def format_rubles(kopecks: int) -> str:
+    return f"{kopecks / 100:.2f}".rstrip("0").rstrip(".") if kopecks % 100 else str(kopecks // 100)
 
-    # Считаем долю на каждого (включая плательщика)
-    count = len(participant_ids) + 1
-    share = round(total_amount / count, 2)
 
-    for p_id in participant_ids:
-        p_id = str(p_id)
-        if p_id == payer_id:
+# ─── Пользователи ────────────────────────────────────────
+
+def register_user(chat_id, user_id, name: str) -> None:
+    _ensure_db()
+    now = _now_iso()
+    with _connect() as conn:
+        conn.execute(
+            """INSERT INTO users (chat_id, user_id, name, updated_at)
+               VALUES (?, ?, ?, ?)
+               ON CONFLICT(chat_id, user_id) DO UPDATE
+               SET name = excluded.name, updated_at = excluded.updated_at""",
+            (str(chat_id), str(user_id), name or str(user_id), now),
+        )
+        conn.commit()
+
+
+def get_all_users_except(chat_id, exclude_id) -> dict[str, str]:
+    _ensure_db()
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT user_id, name FROM users WHERE chat_id = ? AND user_id != ? ORDER BY name",
+            (str(chat_id), str(exclude_id)),
+        ).fetchall()
+        return {row["user_id"]: row["name"] for row in rows}
+
+
+def _get_names(conn: sqlite3.Connection, chat_id: str) -> dict[str, str]:
+    rows = conn.execute(
+        "SELECT user_id, name FROM users WHERE chat_id = ?", (str(chat_id),)
+    ).fetchall()
+    return {row["user_id"]: row["name"] for row in rows}
+
+
+# ─── Журнал и балансы ────────────────────────────────────
+
+def _check_participants(conn: sqlite3.Connection, chat_id: str, payer_id: str, participant_ids) -> list[str]:
+    names = _get_names(conn, chat_id)
+    if str(payer_id) not in names:
+        raise ValueError("Плательщик не найден в базе этого чата.")
+    result: list[str] = []
+    for p in participant_ids or []:
+        p = str(p)
+        if p == str(payer_id) or p in result:
             continue
-
-        # ЛОГИКА ВЗАИМОЗАЧЕТА:
-        # 1. Проверяем, не должен ли ПЛАТЕЛЬЩИК уже этому человеку?
-        payer_debts = db[payer_id].get("debts", {})
-        debt_to_friend = payer_debts.get(p_id, 0)
-
-        if debt_to_friend > 0:
-            if debt_to_friend >= share:
-                # Если мой старый долг больше новой доли, просто уменьшаем мой долг
-                db[payer_id]["debts"][p_id] = round(debt_to_friend - share, 2)
-            else:
-                # Если мой долг меньше, обнуляем его и остаток вешаем на друга
-                remainder = round(share - debt_to_friend, 2)
-                db[payer_id]["debts"][p_id] = 0
-                db[p_id]["debts"][payer_id] = round(db[p_id]["debts"].get(payer_id, 0) + remainder, 2)
-        else:
-            # 2. Если плательщик ничего не был должен, просто увеличиваем долг друга перед ним
-            db[p_id]["debts"][payer_id] = round(db[p_id]["debts"].get(payer_id, 0) + share, 2)
-
-    save_db(db)
-    return share
+        if p not in names:
+            raise ValueError("Один из участников не найден в базе этого чата.")
+        result.append(p)
+    if not result:
+        raise ValueError("Выбери хотя бы одного участника.")
+    return result
 
 
-def get_detailed_report():
-    """Формирует отчет: кто, кому и сколько должен"""
-    db = load_db()
+def _calculate_balances(conn: sqlite3.Connection, chat_id: str) -> dict[str, dict[str, int]]:
+    """Возвращает net-долги: {должник: {кредитор: копейки}}."""
+    rows = conn.execute(
+        "SELECT id, actor_id, type, amount, counterparty_id, reverses_id FROM transactions WHERE chat_id = ? ORDER BY id",
+        (str(chat_id),),
+    ).fetchall()
+    reversed_ids = {row["reverses_id"] for row in rows if row["type"] == "reversal" and row["reverses_id"]}
+
+    shares_by_tx: dict[int, list[sqlite3.Row]] = {}
+    tx_ids = [row["id"] for row in rows if row["type"] == "expense" and row["id"] not in reversed_ids]
+    if tx_ids:
+        placeholders = ",".join("?" for _ in tx_ids)
+        share_rows = conn.execute(
+            f"SELECT transaction_id, user_id, share FROM expense_shares WHERE transaction_id IN ({placeholders})",
+            tx_ids,
+        ).fetchall()
+        for sr in share_rows:
+            shares_by_tx.setdefault(sr["transaction_id"], []).append(sr)
+
+    raw: dict[tuple[str, str], int] = {}
+
+    def add(a: str, b: str, amount: int) -> None:
+        raw[(a, b)] = raw.get((a, b), 0) + amount
+
+    for row in rows:
+        if row["type"] == "reversal":
+            continue
+        if row["id"] in reversed_ids:
+            continue
+        if row["type"] == "expense":
+            payer = row["actor_id"]
+            for sr in shares_by_tx.get(row["id"], []):
+                if sr["user_id"] != payer and sr["share"] > 0:
+                    add(sr["user_id"], payer, sr["share"])
+        elif row["type"] == "settlement":
+            if row["counterparty_id"]:
+                add(row["actor_id"], row["counterparty_id"], -row["amount"])
+        elif row["type"] == "adjustment":
+            if row["counterparty_id"]:
+                add(row["actor_id"], row["counterparty_id"], row["amount"])
+
+    balances: dict[str, dict[str, int]] = {}
+    seen: set[tuple[str, str]] = set()
+    for (a, b) in list(raw.keys()):
+        if (a, b) in seen or (b, a) in seen:
+            continue
+        seen.add((a, b))
+        net = raw.get((a, b), 0) - raw.get((b, a), 0)
+        if net > 0:
+            balances.setdefault(a, {})[b] = net
+        elif net < 0:
+            balances.setdefault(b, {})[a] = -net
+    return balances
+
+
+def get_balances(chat_id) -> dict[str, dict[str, int]]:
+    _ensure_db()
+    with _connect() as conn:
+        return _calculate_balances(conn, str(chat_id))
+
+
+def get_debts_for_user(chat_id, user_id) -> dict[str, int]:
+    """Сколько пользователь должен каждому кредитору (в копейках)."""
+    return dict(get_balances(chat_id).get(str(user_id), {}))
+
+
+def apply_expense(chat_id, payer_id, participant_ids, total_amount, description: str | None = None,
+                  source_message_id: int | None = None, idempotency_key: str | None = None) -> dict:
+    """
+    Записывает расход: плательщик оплатил общий чек, участники (без плательщика)
+    делят его поровну вместе с плательщиком. Возвращает dict с id транзакции и долями.
+    """
+    _ensure_db()
+    payer_id = str(payer_id)
+    total_kop = rubles_to_kopecks(total_amount)
+
+    with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if idempotency_key:
+            existing = conn.execute(
+                "SELECT id FROM transactions WHERE idempotency_key = ?", (idempotency_key,)
+            ).fetchone()
+            if existing:
+                conn.rollback()
+                return {"transaction_id": existing["id"], "duplicate": True}
+        participants = _check_participants(conn, str(chat_id), payer_id, participant_ids)
+        people = [payer_id] + participants
+        base, remainder = divmod(total_kop, len(people))
+        shares: dict[str, int] = {}
+        for idx, uid in enumerate(people):
+            shares[uid] = base + (1 if idx < remainder else 0)
+
+        cur = conn.execute(
+            """INSERT INTO transactions
+               (chat_id, created_at, actor_id, type, amount, description, source_message_id, idempotency_key)
+               VALUES (?, ?, ?, 'expense', ?, ?, ?, ?)""",
+            (str(chat_id), _now_iso(), payer_id, total_kop, description, source_message_id, idempotency_key),
+        )
+        tx_id = cur.lastrowid
+        conn.executemany(
+            "INSERT INTO expense_shares (transaction_id, user_id, share) VALUES (?, ?, ?)",
+            [(tx_id, uid, share) for uid, share in shares.items()],
+        )
+        conn.commit()
+        return {
+            "transaction_id": tx_id,
+            "total_kopecks": total_kop,
+            "share_kopecks": base,
+            "shares": shares,
+        }
+
+
+def settle_debt(chat_id, debtor_id, creditor_id, amount) -> tuple[bool, str]:
+    """Фиксирует возврат долга (частичный или полный) как запись в журнале."""
+    _ensure_db()
+    debtor_id, creditor_id = str(debtor_id), str(creditor_id)
+    try:
+        amount_kop = rubles_to_kopecks(amount)
+    except ValueError as e:
+        return False, html.escape(str(e))
+
+    with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        names = _get_names(conn, str(chat_id))
+        if debtor_id not in names or creditor_id not in names:
+            conn.rollback()
+            return False, "Один из пользователей не найден в базе."
+        balances = _calculate_balances(conn, str(chat_id))
+        current = balances.get(debtor_id, {}).get(creditor_id, 0)
+        debtor_name = html.escape(names[debtor_id])
+        creditor_name = html.escape(names[creditor_id])
+        if current <= 0:
+            conn.rollback()
+            return False, f"<b>{debtor_name}</b> ничего не должен <b>{creditor_name}</b>."
+        if amount_kop > current:
+            conn.rollback()
+            return False, (f"Сумма (<code>{format_rubles(amount_kop)}</code>) больше долга "
+                           f"(<code>{format_rubles(current)}</code>). Ланистеры не платят лишнего!")
+        conn.execute(
+            """INSERT INTO transactions
+               (chat_id, created_at, actor_id, type, amount, counterparty_id, description)
+               VALUES (?, ?, ?, 'settlement', ?, ?, ?)""",
+            (str(chat_id), _now_iso(), debtor_id, amount_kop, creditor_id, "Возврат долга"),
+        )
+        conn.commit()
+        new_debt = current - amount_kop
+        return True, (f"✅ <b>{debtor_name}</b> вернул <b>{creditor_name}</b> "
+                      f"<code>{format_rubles(amount_kop)}</code> р.\n"
+                      f"Остаток долга: <code>{format_rubles(new_debt)}</code> р.")
+
+
+def get_detailed_report(chat_id) -> str:
+    _ensure_db()
+    with _connect() as conn:
+        balances = _calculate_balances(conn, str(chat_id))
+        names = _get_names(conn, str(chat_id))
     lines = []
-
-    for debtor_id, info in db.items():
-        debtor_name = info["name"]
-        debts = info.get("debts", {})
-
-        for creditor_id, amount in debts.items():
-            if amount > 0.01:  # Игнорируем копейки из-за округления
-                creditor_name = db.get(creditor_id, {}).get("name", "Unknown")
-                lines.append(f"• <b>{debtor_name}</b> ➡️ <b>{creditor_name}</b>: <code>{amount}</code> р.")
-
+    for debtor_id in sorted(balances):
+        for creditor_id, kop in balances[debtor_id].items():
+            if kop <= 0:
+                continue
+            debtor_name = html.escape(names.get(debtor_id, "Unknown"))
+            creditor_name = html.escape(names.get(creditor_id, "Unknown"))
+            lines.append(
+                f"• <b>{debtor_name}</b> ➡️ <b>{creditor_name}</b>: "
+                f"<code>{format_rubles(kop)}</code> р."
+            )
     if not lines:
         return "✨ <b>Все в расчете!</b> Долгов нет."
-
     return "<b>💸 Список долгов:</b>\n\n" + "\n".join(lines)
 
 
-def get_all_users_except(exclude_id):
-    """Возвращает список всех известных юзеров для кнопок"""
-    db = load_db()
-    exclude_id = str(exclude_id)
-    return {uid: info["name"] for uid, info in db.items() if uid != exclude_id}
+def get_history(chat_id, limit: int = 10) -> str:
+    _ensure_db()
+    limit = max(1, min(int(limit), 30))
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM transactions WHERE chat_id = ? ORDER BY id DESC LIMIT ?",
+            (str(chat_id), limit),
+        ).fetchall()
+        names = _get_names(conn, str(chat_id))
+    if not rows:
+        return "📜 Журнал операций пока пуст."
+    type_labels = {
+        "expense": "🧾 расход",
+        "settlement": "💰 возврат",
+        "adjustment": "📝 корректировка",
+        "reversal": "↩️ отмена",
+    }
+    lines = ["<b>📜 Последние операции:</b>"]
+    for r in reversed(rows):
+        actor = html.escape(names.get(r["actor_id"], r["actor_id"]))
+        label = type_labels.get(r["type"], r["type"])
+        amount = format_rubles(r["amount"])
+        date = html.escape((r["created_at"] or "")[:16].replace("T", " "))
+        line = f"<code>{date}</code> {label}: {actor} — <code>{amount}</code> р."
+        if r["type"] == "settlement" and r["counterparty_id"]:
+            line += f" → {html.escape(names.get(r['counterparty_id'], r['counterparty_id']))}"
+        if r["description"]:
+            line += f" ({html.escape(r['description'])})"
+        lines.append(line)
+    return "\n".join(lines)
 
 
-def settle_debt(debtor_id, creditor_id, amount):
-    """
-    Списание долга (процесс отдачи денег).
-    debtor_id: кто отдает (тот, кто был должен)
-    creditor_id: кому отдают
-    amount: сколько денег передали (float)
-    """
-    db = load_db()
-    debtor_id = str(debtor_id)
-    creditor_id = str(creditor_id)
+def undo_last(chat_id, actor_id=None) -> tuple[bool, str]:
+    """Отменяет последнюю не отменённую операцию (добавляет reversal в журнал)."""
+    _ensure_db()
+    with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        rows = conn.execute(
+            "SELECT id, actor_id, type, amount, description, reverses_id FROM transactions WHERE chat_id = ? ORDER BY id",
+            (str(chat_id),),
+        ).fetchall()
+        reversed_ids = {r["reverses_id"] for r in rows if r["type"] == "reversal" and r["reverses_id"]}
+        last = None
+        for r in reversed(rows):
+            if r["type"] in ("reversal",) or r["id"] in reversed_ids:
+                continue
+            last = r
+            break
+        if not last:
+            conn.rollback()
+            return False, "Отменять нечего — журнал пуст."
+        conn.execute(
+            """INSERT INTO transactions
+               (chat_id, created_at, actor_id, type, amount, description, reverses_id)
+               VALUES (?, ?, ?, 'reversal', ?, ?, ?)""",
+            (str(chat_id), _now_iso(), str(actor_id or last["actor_id"]), last["amount"],
+             f"Отмена операции #{last['id']}", last["id"]),
+        )
+        conn.commit()
+        return True, f"↩️ Операция #{last['id']} отменена."
 
-    if debtor_id not in db or creditor_id not in db:
-        return False, "Один из пользователей не найден в базе."
 
-    # Проверяем текущий долг
-    current_debt = db[debtor_id].get("debts", {}).get(creditor_id, 0)
+# ─── Черновики диалогов ──────────────────────────────────
 
-    if current_debt <= 0:
-        return False, f"<b>{db[debtor_id]['name']}</b> ничего не должен <b>{db[creditor_id]['name']}</b>."
+def _draft_row_to_dict(row: sqlite3.Row) -> dict:
+    try:
+        participants = json.loads(row["participants"] or "[]")
+    except json.JSONDecodeError:
+        participants = []
+    return {
+        "token": row["token"],
+        "chat_id": row["chat_id"],
+        "owner_id": row["owner_id"],
+        "kind": row["kind"],
+        "amount_kopecks": row["amount_kopecks"],
+        "participants": participants,
+        "creditor_id": row["creditor_id"],
+        "expires_at": row["expires_at"],
+    }
 
-    if amount > current_debt:
-        return False, f"Сумма (<code>{amount}</code>) больше долга (<code>{current_debt}</code>). Ланистеры не платят лишнего!"
 
-    # Списываем долг
-    new_debt = round(current_debt - amount, 2)
-    db[debtor_id]["debts"][creditor_id] = new_debt
+def create_draft(chat_id, owner_id, kind: str, amount_kopecks: int | None = None,
+                 participants: list | None = None, creditor_id=None,
+                 ttl_seconds: int = DRAFT_TTL_SECONDS) -> str:
+    _ensure_db()
+    now = time.time()
+    token = secrets.token_hex(6)
+    with _connect() as conn:
+        conn.execute(
+            "DELETE FROM drafts WHERE chat_id = ? AND owner_id = ?",
+            (str(chat_id), str(owner_id)),
+        )
+        conn.execute(
+            """INSERT INTO drafts
+               (token, chat_id, owner_id, kind, amount_kopecks, participants, creditor_id, created_at, expires_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (token, str(chat_id), str(owner_id), kind, amount_kopecks,
+             json.dumps([str(p) for p in (participants or [])]),
+             str(creditor_id) if creditor_id is not None else None,
+             now, now + ttl_seconds),
+        )
+        conn.commit()
+    return token
 
-    # Если долг обнулился, можно почистить ключ (по желанию)
-    if new_debt == 0:
-        del db[debtor_id]["debts"][creditor_id]
 
-    save_db(db)
-    return True, f"✅ <b>{db[debtor_id]['name']}</b> вернул <b>{db[creditor_id]['name']}</b> <code>{amount}</code> р.\nОстаток долга: <code>{new_debt}</code> р."
+def get_draft(token: str) -> dict | None:
+    _ensure_db()
+    now = time.time()
+    with _connect() as conn:
+        row = conn.execute("SELECT * FROM drafts WHERE token = ?", (str(token),)).fetchone()
+        if not row:
+            return None
+        if row["expires_at"] < now:
+            conn.execute("DELETE FROM drafts WHERE token = ?", (str(token),))
+            conn.commit()
+            return None
+        return _draft_row_to_dict(row)
+
+
+def get_active_draft(chat_id, owner_id, kind: str | None = None) -> dict | None:
+    _ensure_db()
+    now = time.time()
+    with _connect() as conn:
+        if kind:
+            row = conn.execute(
+                """SELECT * FROM drafts WHERE chat_id = ? AND owner_id = ? AND kind = ?
+                   ORDER BY created_at DESC LIMIT 1""",
+                (str(chat_id), str(owner_id), kind),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                """SELECT * FROM drafts WHERE chat_id = ? AND owner_id = ?
+                   ORDER BY created_at DESC LIMIT 1""",
+                (str(chat_id), str(owner_id)),
+            ).fetchone()
+        if not row:
+            return None
+        if row["expires_at"] < now:
+            conn.execute("DELETE FROM drafts WHERE token = ?", (row["token"],))
+            conn.commit()
+            return None
+        return _draft_row_to_dict(row)
+
+
+def update_draft(token: str, **fields) -> bool:
+    _ensure_db()
+    allowed = {"kind", "amount_kopecks", "participants", "creditor_id"}
+    updates, values = [], []
+    for key, value in fields.items():
+        if key not in allowed:
+            continue
+        if key == "participants":
+            value = json.dumps([str(p) for p in (value or [])])
+        elif key in ("creditor_id",) and value is not None:
+            value = str(value)
+        updates.append(f"{key} = ?")
+        values.append(value)
+    if not updates:
+        return False
+    values.append(str(token))
+    with _connect() as conn:
+        cur = conn.execute(
+            f"UPDATE drafts SET {', '.join(updates)} WHERE token = ?", values
+        )
+        conn.commit()
+        return cur.rowcount > 0
+
+
+def delete_draft(token: str) -> None:
+    _ensure_db()
+    with _connect() as conn:
+        conn.execute("DELETE FROM drafts WHERE token = ?", (str(token),))
+        conn.commit()
+
+
+def claim_draft(token: str, chat_id, owner_id) -> dict | None:
+    """Атомарно забирает черновик (защита от двойного нажатия)."""
+    _ensure_db()
+    now = time.time()
+    with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM drafts WHERE token = ?", (str(token),)).fetchone()
+        if (
+            not row
+            or row["expires_at"] < now
+            or row["chat_id"] != str(chat_id)
+            or row["owner_id"] != str(owner_id)
+        ):
+            if row and row["expires_at"] < now:
+                conn.execute("DELETE FROM drafts WHERE token = ?", (str(token),))
+            conn.commit()
+            return None
+        conn.execute("DELETE FROM drafts WHERE token = ?", (str(token),))
+        conn.commit()
+        return _draft_row_to_dict(row)
+
+
+def cleanup_expired_drafts() -> int:
+    _ensure_db()
+    with _connect() as conn:
+        cur = conn.execute("DELETE FROM drafts WHERE expires_at < ?", (time.time(),))
+        conn.commit()
+        return cur.rowcount

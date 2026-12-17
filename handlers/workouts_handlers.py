@@ -7,8 +7,9 @@ from itertools import groupby
 from operator import itemgetter
 from datetime import datetime, timedelta
 
+import access
 from handlers.state import authorized_users
-from config import AUTH_QUESTION, SYSTEM_PROMPT_TRAINER
+from config import get_system_prompt_trainer
 from handlers.base import cancel_conversation
 from llm_service import process_llm
 from workouts import (
@@ -62,7 +63,7 @@ def get_workouts_inline_keyboard() -> InlineKeyboardMarkup:
 async def show_workouts_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     if user_id not in authorized_users:
-        await update.effective_message.reply_text(AUTH_QUESTION)
+        await update.effective_message.reply_text(access.auth_denied_text(user_id))
         return
     
     text = "<b>🏋️ Меню Тренировок:</b>"
@@ -75,7 +76,7 @@ async def show_workouts_menu(update: Update, context: ContextTypes.DEFAULT_TYPE)
 async def start_add_workout(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     user_id = update.effective_user.id
     if user_id not in authorized_users:
-        await update.effective_message.reply_text(AUTH_QUESTION)
+        await update.effective_message.reply_text(access.auth_denied_text(user_id))
         return ConversationHandler.END
 
     if update.callback_query:
@@ -228,7 +229,7 @@ def _clear_add_workout_data(context: ContextTypes.DEFAULT_TYPE):
 async def show_my_workouts(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     if user_id not in authorized_users:
-        await update.effective_message.reply_text(AUTH_QUESTION)
+        await update.effective_message.reply_text(access.auth_denied_text(user_id))
         return
 
     workouts = get_workout_templates(user_id)
@@ -1119,12 +1120,11 @@ async def end_workout_session(update: Update, context: ContextTypes.DEFAULT_TYPE
     if not all_logged_sets:
         summary_lines.append("Не было записано ни одного подхода.")
     else:
-        # Group sets by exercise_id
-        grouped_by_exercise = groupby(sorted(all_logged_sets, key=itemgetter('exercise_id')), key=itemgetter('exercise_id'))
+        # Group sets by exercise name (id может стать NULL после удаления упражнения)
+        grouped_by_exercise = groupby(sorted(all_logged_sets, key=itemgetter('exercise_name')), key=itemgetter('exercise_name'))
         
-        for exercise_id, sets_group in grouped_by_exercise:
+        for exercise_name, sets_group in grouped_by_exercise:
             sets = list(sets_group)
-            exercise_name = sets[0]['exercise_name']
             summary_lines.append(f"\n<b>{html.escape(exercise_name)}</b>")
             for s in sorted(sets, key=itemgetter('set_number')):
                 formatted_weight = f"{s['weight']:.1f}".rstrip('0').rstrip('.') or "0"
@@ -1262,7 +1262,10 @@ async def analyze_exercise_progress(update: Update, context: ContextTypes.DEFAUL
     
     prompt = "\n".join(prompt_lines)
     
-    await process_llm(update, context, prompt, mode="chat", system_prompt_override=SYSTEM_PROMPT_TRAINER)
+    await process_llm(
+        update, context, prompt, mode="chat",
+        system_prompt_override=get_system_prompt_trainer(), kind="trainer",
+    )
 
 add_workout_conversation_handler = ConversationHandler(
     entry_points=[CallbackQueryHandler(start_add_workout, pattern='^workouts_add$')],
