@@ -517,3 +517,55 @@ def test_render_sources_keeps_analysis_and_stays_within_telegram_limit():
     assert "<b>Разбор:</b>" in rendered
     assert "Важный разбор." in rendered
     assert len(rendered) <= 4096
+
+
+def test_validate_factcheck_forward_reference_does_not_require_source_after_forward():
+    now = datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc)
+    forwarded_at = now - timedelta(minutes=5)
+    source_published = now - timedelta(hours=3)
+    raw = json.dumps({
+        "verdict": "confirmed", "confidence": 90,
+        "summary": "Подтверждено свежими СМИ.",
+        "evidence": [{
+            "source_id": "S1", "url": "https://ria.ru/news/1",
+            "quote": "Событие произошло сегодня", "published_at": "2026-12-17 07:00 UTC",
+        }],
+    }, ensure_ascii=False)
+    result = factcheck.validate_factcheck(
+        raw, _dated_sources(source_published),
+        claim_at=forwarded_at, now=now, claim_explicit=False,
+    )
+    assert result.verdict == "confirmed"
+    assert not result.downgraded
+
+
+def test_validate_factcheck_explicit_recent_claim_still_requires_newer_source():
+    now = datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc)
+    raw = json.dumps({
+        "verdict": "confirmed", "confidence": 90,
+        "summary": "Подтверждено.",
+        "evidence": [{
+            "source_id": "S1", "url": "https://ria.ru/news/1",
+            "quote": "Событие произошло сегодня", "published_at": "2026-12-17 07:00 UTC",
+        }],
+    }, ensure_ascii=False)
+    result = factcheck.validate_factcheck(
+        raw, _dated_sources(now - timedelta(hours=3)),
+        claim_at=now - timedelta(hours=1), now=now, claim_explicit=True,
+    )
+    assert result.verdict == "insufficient"
+    assert result.confidence == 0
+
+
+def test_insufficient_render_does_not_show_fake_25_percent():
+    result = factcheck.ValidatedFactCheck(
+        verdict="insufficient", confidence=0,
+        summary="Не хватает источников.",
+        reasons=["Нет источников, опубликованных после даты утверждения."],
+    )
+    main = factcheck.render_main_html(result, "<b>Gemini: test</b>")
+    assert "25%" not in main
+    assert "недостаточно доказательств" in main
+    expanded = factcheck.render_sources_html(result, "<b>Gemini: test</b>")
+    assert "25%" not in expanded
+    assert "Не хватает источников." in expanded

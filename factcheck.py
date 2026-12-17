@@ -82,21 +82,13 @@ def _as_utc(dt: datetime | None) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
-def extract_claim_datetime(
+def _claim_datetime_info(
     text: str,
     *,
     now: datetime | None = None,
     reference: datetime | None = None,
-) -> datetime | None:
-    """Определяет дату/время утверждения.
-
-    Приоритет:
-    1. относительная дата в тексте («2 часа назад», «сегодня», «вчера», ...):
-       отсчёт идёт от reference (дата пересылки/сообщения), иначе от now;
-    2. абсолютная дата в тексте (16.12.2026, 2026-12-16, «16 декабря 2026»);
-    3. reference (дата пересланного/цитируемого сообщения);
-    4. None (дата утверждения неизвестна).
-    """
+) -> tuple[datetime | None, bool]:
+    """Возвращает (дата утверждения, была ли дата явно в тексте)."""
     raw = (text or "").strip()
     lower = raw.lower().replace("ё", "е")
     base = _as_utc(reference) or _as_utc(now) or datetime.now(timezone.utc)
@@ -164,8 +156,27 @@ def extract_claim_datetime(
                 explicit = None
 
     if explicit is not None:
-        return _as_utc(explicit)
-    return _as_utc(reference)
+        return _as_utc(explicit), True
+    return _as_utc(reference), False
+
+
+def extract_claim_datetime(
+    text: str,
+    *,
+    now: datetime | None = None,
+    reference: datetime | None = None,
+) -> datetime | None:
+    """Определяет дату/время утверждения.
+
+    Приоритет:
+    1. относительная дата в тексте («2 часа назад», «сегодня», «вчера», ...):
+       отсчёт идёт от reference (дата пересылки/сообщения), иначе от now;
+    2. абсолютная дата в тексте (16.12.2026, 2026-12-16, «16 декабря 2026»);
+    3. reference (дата пересланного/цитируемого сообщения);
+    4. None (дата утверждения неизвестна).
+    """
+    dt, _explicit = _claim_datetime_info(text, now=now, reference=reference)
+    return dt
 
 
 def message_reference_datetime(message) -> datetime | None:
@@ -187,10 +198,16 @@ def message_reference_datetime(message) -> datetime | None:
     return None
 
 
-def claim_datetime_for_message(message, text: str) -> datetime | None:
+def claim_datetime_info_for_message(message, text: str) -> tuple[datetime | None, bool]:
+    """Дата утверждения и признак того, что она взята из текста, а не из даты пересылки."""
     now = _as_utc(getattr(message, "date", None)) or datetime.now(timezone.utc)
     reference = message_reference_datetime(message)
-    return extract_claim_datetime(text, now=now, reference=reference)
+    return _claim_datetime_info(text, now=now, reference=reference)
+
+
+def claim_datetime_for_message(message, text: str) -> datetime | None:
+    dt, _explicit = claim_datetime_info_for_message(message, text)
+    return dt
 
 
 def parse_factcheck_json(text: str) -> dict | None:
@@ -324,6 +341,7 @@ def validate_factcheck(
     *,
     claim_at: datetime | None = None,
     now: datetime | None = None,
+    claim_explicit: bool = True,
 ) -> ValidatedFactCheck:
     """Парсит и валидирует вердикт. Невалидный/недоказанный вердикт понижается."""
     sources = sources or []
@@ -441,7 +459,7 @@ def validate_factcheck(
     if verdict in strong_verdicts and not strong_evidence:
         reasons.append("Недостаточно источников с ссылкой, цитатой и датой публикации.")
         verdict = "insufficient"
-    elif verdict in strong_verdicts and fresh and claim_utc is not None:
+    elif verdict in strong_verdicts and fresh and claim_utc is not None and claim_explicit:
         if not any(e["published_dt"] >= claim_utc for e in strong_evidence):
             reasons.append(
                 "Нет источников, опубликованных после даты утверждения (утверждение свежее)."
@@ -452,8 +470,8 @@ def validate_factcheck(
         verdict = "insufficient"
 
     if verdict == "insufficient":
-        # Не даём уверенно утверждать «фейк»/«правду» без доказательств.
-        confidence = min(confidence, 25 if reasons else 30)
+        # У вердикта «Недостаточно данных» нет осмысленного процента уверенности.
+        confidence = 0
 
     return ValidatedFactCheck(
         verdict=verdict,
@@ -508,6 +526,12 @@ def _safe_url_for_html(url: str) -> str:
     return url
 
 
+def _confidence_line(result: ValidatedFactCheck) -> str:
+    if result.verdict == "insufficient":
+        return "📊 <b>Уверенность:</b> — <i>(недостаточно доказательств)</i>"
+    return f"📊 <b>Уверенность:</b> <code>{result.confidence}%</code>"
+
+
 def render_main_html(result: ValidatedFactCheck, model_header: str) -> str:
     label = VERDICT_LABELS.get(result.verdict, VERDICT_LABELS["insufficient"])
     emoji = VERDICT_EMOJI.get(result.verdict, "❓")
@@ -515,7 +539,7 @@ def render_main_html(result: ValidatedFactCheck, model_header: str) -> str:
         model_header,
         "",
         f"{emoji} <b>Вердикт:</b> {html.escape(label)}",
-        f"📊 <b>Уверенность:</b> <code>{result.confidence}%</code>",
+        _confidence_line(result),
         "",
         "<b>Разбор:</b>",
         to_html(result.summary[:2600]),
@@ -541,7 +565,7 @@ def render_sources_html(result: ValidatedFactCheck, model_header: str) -> str:
         model_header,
         "",
         f"{emoji} <b>Вердикт:</b> {html.escape(label)}",
-        f"📊 <b>Уверенность:</b> <code>{result.confidence}%</code>",
+        _confidence_line(result),
         "",
         "<b>Разбор:</b>",
         to_html(result.summary[:2600]),

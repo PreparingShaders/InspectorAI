@@ -27,7 +27,7 @@ from config import (
 )
 from factcheck import (
     build_factcheck_message,
-    claim_datetime_for_message,
+    claim_datetime_info_for_message,
     validate_factcheck,
 )
 from llm_providers import GeminiProvider, OpenRouterProvider
@@ -466,6 +466,7 @@ async def process_llm(update, context, query, selected_model=None, selected_prov
     final_query = query
     factcheck_sources: list[dict] = []
     factcheck_claim_at = None
+    factcheck_claim_explicit = False
     if mode == "inspector":
         if status_msg:
             await context.bot.edit_message_text(
@@ -502,7 +503,7 @@ async def process_llm(update, context, query, selected_model=None, selected_prov
         message = getattr(update, "effective_message", None) or getattr(update, "message", None)
         if message is not None:
             try:
-                factcheck_claim_at = claim_datetime_for_message(
+                factcheck_claim_at, factcheck_claim_explicit = claim_datetime_info_for_message(
                     message, search_term or query
                 )
             except Exception as e:
@@ -588,6 +589,7 @@ async def process_llm(update, context, query, selected_model=None, selected_prov
             factcheck_sources,
             claim_at=factcheck_claim_at,
             now=datetime.now(timezone.utc),
+            claim_explicit=factcheck_claim_explicit,
         )
         logger.info(
             "Фактчек: verdict=%s confidence=%s evidence=%d downgraded=%s reasons=%s",
