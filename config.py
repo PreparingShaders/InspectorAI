@@ -80,7 +80,10 @@ TTS_FALLBACK_PROVIDERS = [
     for p in os.getenv("TTS_FALLBACK_PROVIDERS", "gtts").split(",")
     if p.strip()
 ]
-TTS_TIMEOUT_SECONDS = float(os.getenv("TTS_TIMEOUT_SECONDS", "60"))
+TTS_TIMEOUT_SECONDS = float(os.getenv("TTS_TIMEOUT_SECONDS", "20"))
+# Сколько максимум ждать один TTS-движок (edge/gtts/gemini) и отправку голосового.
+TTS_PROVIDER_TIMEOUT_SECONDS = float(os.getenv("TTS_PROVIDER_TIMEOUT_SECONDS", "12"))
+TTS_SEND_TIMEOUT_SECONDS = float(os.getenv("TTS_SEND_TIMEOUT_SECONDS", "20"))
 TTS_MAX_CHARS = int(os.getenv("TTS_MAX_CHARS", "2000"))
 TTS_CACHE_TTL_SECONDS = int(os.getenv("TTS_CACHE_TTL_SECONDS", str(7 * 24 * 3600)))
 

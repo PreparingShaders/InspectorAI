@@ -189,9 +189,10 @@ def test_synth_edge_maps_voice_and_text(monkeypatch):
     calls = {}
 
     class FakeCommunicate:
-        def __init__(self, text, voice):
+        def __init__(self, text, voice, **kwargs):
             calls["text"] = text
             calls["voice"] = voice
+            calls["kwargs"] = kwargs
 
         async def stream(self):
             yield {"type": "audio", "data": b"mp3-part-1"}
@@ -207,14 +208,18 @@ def test_synth_edge_maps_voice_and_text(monkeypatch):
     assert ogg == b"OggS-mp3-part-1mp3-part-2"
     assert duration == 4
     assert label == "edge:Dmitry"
-    assert calls == {"text": "Привет", "voice": "ru-RU-DmitryNeural"}
+    assert calls["text"] == "Привет"
+    assert calls["voice"] == "ru-RU-DmitryNeural"
+    assert calls["kwargs"]["max_retries"] == 0
+    assert calls["kwargs"]["receive_timeout"] <= 8
 
 
 def test_synth_gtts_uses_russian_voice_and_mp3(monkeypatch):
     captured = {}
 
-    def fake_render(text):
+    def fake_render(text, timeout=8.0):
         captured["text"] = text
+        captured["timeout"] = timeout
         return b"fake-mp3"
 
     monkeypatch.setattr(tts_service, "_render_gtts", fake_render)
@@ -224,6 +229,7 @@ def test_synth_gtts_uses_russian_voice_and_mp3(monkeypatch):
     )
     ogg, duration, label = asyncio.run(tts_service._synth_gtts("Привет", "Svetlana"))
     assert captured["text"] == "Привет"
+    assert 2.0 <= captured["timeout"] <= 8.0
     assert ogg == b"OggS-fake-mp3"
     assert duration == 3
     assert label == "gtts:Google"
@@ -251,6 +257,48 @@ async def test_synthesize_prepared_falls_back_to_gtts_and_caches(monkeypatch):
     # Другой текст: edge в коротком cooldown, сразу идёт gTTS.
     await tts_service._synthesize_prepared("Другой текст", "Svetlana")
     assert edge.await_count == 1 and gtts.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_hanging_provider_times_out_and_switches_to_fallback(monkeypatch):
+    monkeypatch.setattr(config, "TTS_PROVIDER", "edge")
+    monkeypatch.setattr(config, "TTS_FALLBACK_PROVIDERS", ["gtts"])
+    monkeypatch.setattr(config, "TTS_PROVIDER_TIMEOUT_SECONDS", 0.05)
+
+    async def slow_edge(text, voice):
+        await asyncio.sleep(2.0)
+        return b"OggS-too-late", 1, "edge:Svetlana"
+
+    gtts = AsyncMock(return_value=(b"OggS-gtts", 2, "gtts:Google"))
+    monkeypatch.setitem(tts_service._SYNTHESIZERS, "edge", slow_edge)
+    monkeypatch.setitem(tts_service._SYNTHESIZERS, "gtts", gtts)
+
+    ogg, duration, label = await tts_service._synthesize_prepared("Медленный провайдер", "Svetlana")
+    assert (ogg, duration, label) == (b"OggS-gtts", 2, "gtts:Google")
+    gtts.assert_awaited_once()
+    assert tts_service._provider_retry_at["edge"] > time.monotonic()
+
+
+@pytest.mark.asyncio
+async def test_schedule_voice_reply_does_not_block_caller(monkeypatch):
+    access.add_user(USER_ID)
+    access.set_daily_limit(USER_ID, 10)
+    state_handlers.set_voice_replies(USER_ID, True)
+    gate = asyncio.Event()
+
+    async def slow_maybe_send(*args, **kwargs):
+        await gate.wait()
+        return True
+
+    monkeypatch.setattr(tts_service, "maybe_send_voice_reply", slow_maybe_send)
+    task = tts_service.schedule_voice_reply(
+        _make_update(), SimpleNamespace(bot=SimpleNamespace()), "Привет",
+    )
+    assert task is not None
+    assert not task.done()  # вызывающий код уже свободен, хотя синтез ещё идёт
+    gate.set()
+    await tts_service.wait_background_tasks(timeout=2)
+    assert task.done() and task.result() is True
 
 
 @pytest.mark.asyncio
@@ -439,6 +487,8 @@ async def test_process_llm_sends_voice_reply_when_enabled(monkeypatch):
     )
     reply = await llm_service.process_llm(update, context, "Привет", mode="chat")
     assert reply == "Ответ бота"
+    # Текст пришёл сразу, озвучка догоняет в фоне.
+    await tts_service.wait_background_tasks(timeout=2)
     synth.assert_awaited_once()
     assert synth.await_args.args[0] == "Ответ бота"
     send_voice.assert_awaited_once()

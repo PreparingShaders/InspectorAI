@@ -453,7 +453,7 @@ async def handle_nutrition_photo(update: Update, context: ContextTypes.DEFAULT_T
         ]
         await status_msg.edit_text(f"{formatted_text}\n\nСохранить этот прием пищи?", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="HTML")
         try:
-            from tts_service import maybe_send_voice_reply
+            from tts_service import schedule_voice_reply
             speech_parts = []
             comment = meal_data.get("comment")
             if comment:
@@ -465,7 +465,7 @@ async def handle_nutrition_photo(update: Update, context: ContextTypes.DEFAULT_T
                 f"жиры {meal_data.get('fats', 0)} граммов, "
                 f"углеводы {meal_data.get('carbs', 0)} граммов."
             )
-            await maybe_send_voice_reply(
+            schedule_voice_reply(
                 update, context, "\n".join(speech_parts),
                 thread_id=getattr(message, "message_thread_id", None),
             )

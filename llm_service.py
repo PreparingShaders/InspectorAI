@@ -316,12 +316,17 @@ async def _safe_edit_status(context, chat_id: int, status_msg, text: str) -> Non
 
 
 async def _send_voice_if_enabled(update, context, text: str, thread_id: int | None) -> None:
-    """Если у пользователя включена озвучка — отправляет голосовое с ответом."""
+    """Если у пользователя включена озвучка — ставит голосовое в фон.
+
+    Озвучка не должна задерживать текстовый ответ и блокировать обработку
+    следующих сообщений чата: синтез и отправка идут отдельной задачей
+    с собственными таймаутами.
+    """
     try:
-        from tts_service import maybe_send_voice_reply
-        await maybe_send_voice_reply(update, context, text, thread_id=thread_id)
+        from tts_service import schedule_voice_reply
+        schedule_voice_reply(update, context, text, thread_id=thread_id)
     except Exception as e:
-        logger.warning("Не удалось отправить озвучку ответа: %s", e)
+        logger.warning("Не удалось запустить озвучку ответа: %s", e)
 
 
 def _streaming_enabled() -> bool:

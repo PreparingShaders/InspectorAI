@@ -31,6 +31,8 @@ _client = None
 # Короткий cooldown для TTS-провайдеров, которые не сработали (например,
 # кончилась дневная квота Gemini), чтобы следующие запросы сразу шли в fallback.
 _provider_retry_at: dict[str, float] = {}
+# Фоновые задачи озвучки: держим ссылки, чтобы их не собрал GC.
+_background_tasks: set[asyncio.Task] = set()
 
 _EDGE_VOICE_NAMES = {
     "Svetlana": "ru-RU-SvetlanaNeural",
@@ -227,12 +229,20 @@ async def _synth_edge(text: str, voice: str | None) -> tuple[bytes, int, str]:
 
     voice_key = config.normalize_tts_voice(voice or config.TTS_VOICE, provider="edge")
     short_name = _EDGE_VOICE_NAMES.get(voice_key, _EDGE_VOICE_NAMES["Svetlana"])
+    http_timeout = max(2, min(8, int(config.TTS_PROVIDER_TIMEOUT_SECONDS)))
     buf = bytearray()
     last_error: Exception | None = None
     for attempt in range(2):
         buf = bytearray()
         try:
-            communicate = edge_tts.Communicate(text, voice=short_name)
+            # max_retries=0: свои ограниченные попытки вместо долгих внутренних ретраев
+            # edge-tts (по умолчанию 2 ретрая с receive_timeout=60с каждый).
+            communicate = edge_tts.Communicate(
+                text, voice=short_name,
+                connect_timeout=min(5, http_timeout),
+                receive_timeout=http_timeout,
+                max_retries=0,
+            )
             async for chunk in communicate.stream():
                 if chunk.get("type") == "audio":
                     data = chunk.get("data")
@@ -245,7 +255,7 @@ async def _synth_edge(text: str, voice: str | None) -> tuple[bytes, int, str]:
             last_error = e
         if attempt == 0:
             # Соединение с сервисом иногда рвётся (код 1006) — одна быстрая повторная попытка.
-            await asyncio.sleep(0.4)
+            await asyncio.sleep(0.3)
     if not buf:
         raise TTSError(f"edge-tts: {last_error}")
     ogg_bytes, duration = await asyncio.to_thread(
@@ -254,18 +264,20 @@ async def _synth_edge(text: str, voice: str | None) -> tuple[bytes, int, str]:
     return ogg_bytes, duration, f"edge:{voice_key}"
 
 
-def _render_gtts(text: str) -> bytes:
+def _render_gtts(text: str, timeout: float = 8.0) -> bytes:
     from gtts import gTTS
 
     buf = io.BytesIO()
-    gTTS(text=text, lang="ru").write_to_fp(buf)
+    # У gTTS по умолчанию timeout=None (может висеть вечно) — обязательно ограничиваем.
+    gTTS(text=text, lang="ru", timeout=timeout).write_to_fp(buf)
     return buf.getvalue()
 
 
 async def _synth_gtts(text: str, voice: str | None) -> tuple[bytes, int, str]:
     """Запасной синтез через gTTS (Google Translate TTS, без ключа)."""
+    http_timeout = max(2.0, min(8.0, float(config.TTS_PROVIDER_TIMEOUT_SECONDS)))
     try:
-        mp3_bytes = await asyncio.to_thread(_render_gtts, text)
+        mp3_bytes = await asyncio.to_thread(_render_gtts, text, http_timeout)
     except ImportError as e:
         raise TTSError("gTTS не установлен") from e
     except Exception as e:
@@ -346,7 +358,10 @@ async def _synthesize_prepared(text: str, voice: str | None = None) -> tuple[byt
         synth = _SYNTHESIZERS[provider]
         started = time.perf_counter()
         try:
-            ogg_bytes, duration, label = await synth(text, requested_voice)
+            ogg_bytes, duration, label = await asyncio.wait_for(
+                synth(text, requested_voice),
+                timeout=float(config.TTS_PROVIDER_TIMEOUT_SECONDS),
+            )
             logger.info(
                 "TTS %s: %d символов → OGG %d байт (~%d с) за %.2f с",
                 label, len(text), len(ogg_bytes), duration,
@@ -362,8 +377,9 @@ async def _synthesize_prepared(text: str, voice: str | None = None) -> tuple[byt
         except Exception as e:
             ttl = 1800.0 if _is_quota_error(e) else 30.0
             _provider_retry_at[provider] = time.monotonic() + ttl
-            logger.warning("TTS провайдер %s не сработал: %s", provider, e)
-            errors.append(f"{provider}: {e}")
+            reason = str(e) or type(e).__name__
+            logger.warning("TTS провайдер %s не сработал: %s", provider, reason)
+            errors.append(f"{provider}: {reason}")
 
     last_error = errors[-1][:200] if errors else "нет доступных TTS-провайдеров"
     raise TTSError(f"Не удалось синтезировать речь ({last_error})")
@@ -424,20 +440,59 @@ async def maybe_send_voice_reply(update, context, text: str, *,
         ogg_bytes, duration, _model = await _synthesize_prepared(
             prepared, voice=get_tts_voice(user_id),
         )
-        await context.bot.send_voice(
-            chat_id=chat_id,
-            voice=io.BytesIO(ogg_bytes),
-            filename="reply.ogg",
-            duration=duration,
-            message_thread_id=thread_id,
+        await asyncio.wait_for(
+            context.bot.send_voice(
+                chat_id=chat_id,
+                voice=io.BytesIO(ogg_bytes),
+                filename="reply.ogg",
+                duration=duration,
+                message_thread_id=thread_id,
+            ),
+            timeout=float(config.TTS_SEND_TIMEOUT_SECONDS),
         )
     except Exception as e:
         if ticket is not None:
             await ticket.refund()
-        logger.error("Не удалось озвучить ответ: %s", e)
+        reason = str(e) or type(e).__name__
+        logger.error("Не удалось озвучить ответ: %s", reason)
         await _safe_send_text(context, chat_id, "🔇 Не удалось озвучить ответ.", thread_id)
         return False
 
     if ticket is not None:
         await ticket.commit()
     return True
+
+
+def schedule_voice_reply(update, context, text: str, *, thread_id: int | None = None) -> asyncio.Task | None:
+    """Запускает озвучку в фоне, чтобы она не задерживала ответ и не блокировала чат."""
+    user = getattr(update, "effective_user", None)
+    user_id = getattr(user, "id", None)
+    if not isinstance(user_id, int) or not get_voice_replies(user_id):
+        return None
+    chat = getattr(update, "effective_chat", None)
+    if not isinstance(getattr(chat, "id", None), int):
+        return None
+    task = asyncio.create_task(
+        maybe_send_voice_reply(update, context, text, thread_id=thread_id),
+        name="tts-voice-reply",
+    )
+    _background_tasks.add(task)
+
+    def _done(finished: asyncio.Task) -> None:
+        _background_tasks.discard(finished)
+        if finished.cancelled():
+            return
+        exc = finished.exception()
+        if exc is not None:
+            logger.warning("Фоновая озвучка завершилась с ошибкой: %s", exc)
+
+    task.add_done_callback(_done)
+    return task
+
+
+async def wait_background_tasks(timeout: float | None = None) -> None:
+    """Дожидается фоновых озвучек (используется в тестах/при остановке)."""
+    pending = list(_background_tasks)
+    if not pending:
+        return
+    await asyncio.wait(pending, timeout=timeout)
