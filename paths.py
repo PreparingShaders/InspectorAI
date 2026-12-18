@@ -12,6 +12,8 @@ WORKOUTS_DB = BASE_DIR / "workouts.db"
 FINANCE_DB = BASE_DIR / "finance.db"
 SETTINGS_DB = BASE_DIR / "settings.db"
 ACCESS_DB = BASE_DIR / "access.db"
+TRANSCRIPTION_CACHE_DB = BASE_DIR / "transcription_cache.db"
+TTS_CACHE_DB = BASE_DIR / "tts_cache.db"
 FINANCE_LEGACY_JSON = BASE_DIR / "finance_db.json"
 
 BACKUP_DIR = BASE_DIR / "backups"

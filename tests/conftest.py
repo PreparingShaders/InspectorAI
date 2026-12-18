@@ -32,6 +32,8 @@ def isolate_storage(tmp_path, monkeypatch):
     import finance
     import nutrition
     import settings_store
+    import transcription_cache
+    import tts_cache
     import usage_limits
     import workouts
 
@@ -41,6 +43,8 @@ def isolate_storage(tmp_path, monkeypatch):
     monkeypatch.setattr(workouts, "DB_NAME", tmp_path / "workouts.db")
     monkeypatch.setattr(settings_store, "DB_FILE", tmp_path / "settings.db")
     monkeypatch.setattr(access, "DB_FILE", tmp_path / "access.db")
+    monkeypatch.setattr(transcription_cache, "DB_FILE", tmp_path / "transcription_cache.db")
+    monkeypatch.setattr(tts_cache, "DB_FILE", tmp_path / "tts_cache.db")
     monkeypatch.setattr(usage_limits, "DB_FILE", tmp_path / "access.db")
     usage_limits.reset_state()
     access.init(config.ALLOWED_USER_IDS)

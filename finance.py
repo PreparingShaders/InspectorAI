@@ -74,6 +74,7 @@ CREATE TABLE IF NOT EXISTS drafts (
     kind TEXT NOT NULL,
     amount_kopecks INTEGER,
     participants TEXT NOT NULL DEFAULT '[]',
+    shares TEXT NOT NULL DEFAULT '{}',
     creditor_id TEXT,
     created_at REAL NOT NULL,
     expires_at REAL NOT NULL
@@ -93,6 +94,10 @@ def _now_iso() -> str:
 def _ensure_db() -> None:
     with _connect() as conn:
         conn.executescript(SCHEMA)
+        # Миграция старых баз: в drafts появилась колонка shares (доли в копейках).
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(drafts)").fetchall()}
+        if "shares" not in columns:
+            conn.execute("ALTER TABLE drafts ADD COLUMN shares TEXT NOT NULL DEFAULT '{}'")
         conn.commit()
     _migrate_legacy_if_needed()
 
@@ -171,19 +176,124 @@ def rubles_to_kopecks(amount) -> int:
     return kop
 
 
+_AMOUNT_RE = re.compile(
+    r"(?<![\d.,])"
+    r"(\d{1,3}(?:[ \u00a0\u202f]\d{3})+(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?)"
+    r"(?:\s*(к|тыс\.?|тысяч[а-яё]*)(?!\w))?",
+    re.IGNORECASE,
+)
+
+
 def parse_amount(text: str) -> int | None:
-    """Находит первое число в тексте и возвращает сумму в копейках."""
-    match = re.search(r"(\d+(?:[.,]\d{1,2})?)", text or "")
+    """Находит первую сумму в тексте и возвращает её в копейках.
+
+    Понимает разделители тысяч («1 500», «1 500 000»), десятичную запятую
+    («1,5») и сокращения тысяч («1,5к», «2 тыс.», «3 тысячи»).
+    """
+    match = _AMOUNT_RE.search(text or "")
     if not match:
         return None
+    raw = (
+        match.group(1)
+        .replace(" ", "")
+        .replace("\u00a0", "")
+        .replace("\u202f", "")
+        .replace(",", ".")
+    )
+    multiplier = Decimal("1000") if match.group(2) else Decimal("1")
     try:
-        return rubles_to_kopecks(match.group(1))
-    except ValueError:
+        return rubles_to_kopecks(Decimal(raw) * multiplier)
+    except (ValueError, InvalidOperation):
         return None
 
 
 def format_rubles(kopecks: int) -> str:
     return f"{kopecks / 100:.2f}".rstrip("0").rstrip(".") if kopecks % 100 else str(kopecks // 100)
+
+
+def _parse_share_decimal(token: str) -> Decimal:
+    cleaned = token.strip().replace(" ", "").replace("\u00a0", "").replace(",", ".")
+    if not cleaned:
+        raise ValueError("Пустое значение доли.")
+    try:
+        value = Decimal(cleaned)
+    except (InvalidOperation, ValueError) as e:
+        raise ValueError(f"Не похоже на число: «{token.strip()}».") from e
+    if not value.is_finite() or value < 0:
+        raise ValueError(f"Доля должна быть неотрицательным числом: «{token.strip()}».")
+    return value
+
+
+def parse_share_input(text: str, total_kopecks: int, people_count: int) -> list[int]:
+    """Разбирает пользовательский ввод долей в порядке участников.
+
+    Поддерживает два формата:
+    - точные суммы в рублях через пробел/точку с запятой: «500 700 300»
+      (в сумме должны дать total_kopecks);
+    - веса через двоеточие: «1:2:1» (делит сумму пропорционально, остаток
+      в копейках распределяется по наибольшим дробным частям).
+
+    Возвращает список долей в копейках длиной people_count.
+    Бросает ValueError с понятным пользователю текстом.
+    """
+    if people_count < 1:
+        raise ValueError("Некому делить сумму.")
+    raw = (text or "").strip()
+    if not raw:
+        raise ValueError("Пустой ввод. Укажи суммы или веса долей.")
+
+    if ":" in raw:
+        parts = [p.strip() for p in raw.split(":")]
+        if len(parts) != people_count:
+            raise ValueError(
+                f"Нужно {people_count} веса через двоеточие, а получилось {len(parts)}. "
+                "Например: 1:2:1"
+            )
+        weights = [_parse_share_decimal(p) for p in parts]
+        total_weight = sum(weights, Decimal(0))
+        if total_weight <= 0:
+            raise ValueError("Сумма весов должна быть больше нуля.")
+        exact = [Decimal(total_kopecks) * w / total_weight for w in weights]
+        floors = [int(v) for v in exact]
+        remainder = total_kopecks - sum(floors)
+        order = sorted(
+            range(people_count),
+            key=lambda i: (exact[i] - floors[i], -i),
+            reverse=True,
+        )
+        for i in order[:remainder]:
+            floors[i] += 1
+        return floors
+
+    # Точные суммы: разделяем пробелами/точками с запятой; запятая может быть
+    # как десятичным разделителем, так и разделителем списка («500, 700»).
+    tokens: list[str] = []
+    for chunk in re.split(r"[\s;]+", raw):
+        chunk = chunk.strip().strip(",")
+        if not chunk:
+            continue
+        if "," in chunk and not re.fullmatch(r"\d+,\d{1,2}", chunk):
+            tokens.extend(part for part in chunk.split(",") if part)
+        else:
+            tokens.append(chunk)
+    if len(tokens) != people_count:
+        raise ValueError(
+            f"Нужно {people_count} сумм (по одной на каждого участника), "
+            f"а получилось {len(tokens)}. Например: 500 700 300"
+        )
+    amounts: list[int] = []
+    for token in tokens:
+        value = _parse_share_decimal(token) * 100
+        if value != value.to_integral_value():
+            raise ValueError(f"Слишком много знаков после запятой: «{token}».")
+        amounts.append(int(value))
+    total = sum(amounts)
+    if total != total_kopecks:
+        raise ValueError(
+            f"Сумма долей {format_rubles(total)} ₽ не совпадает с общей суммой "
+            f"{format_rubles(total_kopecks)} ₽."
+        )
+    return amounts
 
 
 # ─── Пользователи ────────────────────────────────────────
@@ -312,10 +422,14 @@ def get_debts_for_user(chat_id, user_id) -> dict[str, int]:
 
 
 def apply_expense(chat_id, payer_id, participant_ids, total_amount, description: str | None = None,
-                  source_message_id: int | None = None, idempotency_key: str | None = None) -> dict:
+                  source_message_id: int | None = None, idempotency_key: str | None = None,
+                  custom_shares: dict[str, int] | None = None) -> dict:
     """
     Записывает расход: плательщик оплатил общий чек, участники (без плательщика)
     делят его поровну вместе с плательщиком. Возвращает dict с id транзакции и долями.
+
+    custom_shares — необязательные доли в копейках для каждого участника
+    (включая плательщика): должны покрывать всех people и в сумме давать total_kop.
     """
     _ensure_db()
     payer_id = str(payer_id)
@@ -333,9 +447,26 @@ def apply_expense(chat_id, payer_id, participant_ids, total_amount, description:
         participants = _check_participants(conn, str(chat_id), payer_id, participant_ids)
         people = [payer_id] + participants
         base, remainder = divmod(total_kop, len(people))
-        shares: dict[str, int] = {}
-        for idx, uid in enumerate(people):
-            shares[uid] = base + (1 if idx < remainder else 0)
+        if custom_shares is not None:
+            if not isinstance(custom_shares, dict):
+                raise ValueError("Некорректный формат долей.")
+            normalized = {str(uid): share for uid, share in custom_shares.items()}
+            if set(normalized) != set(people):
+                raise ValueError("Доли не соответствуют выбранным участникам.")
+            shares: dict[str, int] = {}
+            for uid in people:
+                share = normalized[uid]
+                if isinstance(share, bool) or not isinstance(share, int) or share < 0:
+                    raise ValueError("Некорректная доля участника.")
+                shares[uid] = share
+            if sum(shares.values()) != total_kop:
+                raise ValueError("Сумма долей должна совпадать с общей суммой.")
+            unequal = True
+        else:
+            shares = {}
+            for idx, uid in enumerate(people):
+                shares[uid] = base + (1 if idx < remainder else 0)
+            unequal = False
 
         cur = conn.execute(
             """INSERT INTO transactions
@@ -352,7 +483,8 @@ def apply_expense(chat_id, payer_id, participant_ids, total_amount, description:
         return {
             "transaction_id": tx_id,
             "total_kopecks": total_kop,
-            "share_kopecks": base,
+            "share_kopecks": None if unequal else base,
+            "unequal": unequal,
             "shares": shares,
         }
 
@@ -521,7 +653,10 @@ def get_history(chat_id, limit: int = 10) -> str:
                 lines = [f"💸 {date} · {actor} дал в долг {amount} → {debtor}{description}"]
             else:
                 lines = [f"🧾 {date} · {actor} оплатил {amount}{description}"]
-                participants = [person(uid) for uid, _ in others]
+                participants = [
+                    f"{person(uid)} — {format_rubles(share)} ₽"
+                    for uid, share in others
+                ]
                 if participants:
                     lines.append("👥 Участники: " + ", ".join(participants))
         elif tx_type == "settlement":
@@ -578,6 +713,15 @@ def _draft_row_to_dict(row: sqlite3.Row) -> dict:
         participants = json.loads(row["participants"] or "[]")
     except json.JSONDecodeError:
         participants = []
+    try:
+        raw_shares = json.loads(row["shares"] or "{}")
+    except (json.JSONDecodeError, KeyError, TypeError):
+        raw_shares = {}
+    shares: dict[str, int] = {}
+    if isinstance(raw_shares, dict):
+        for uid, value in raw_shares.items():
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                shares[str(uid)] = value
     return {
         "token": row["token"],
         "chat_id": row["chat_id"],
@@ -585,6 +729,7 @@ def _draft_row_to_dict(row: sqlite3.Row) -> dict:
         "kind": row["kind"],
         "amount_kopecks": row["amount_kopecks"],
         "participants": participants,
+        "shares": shares,
         "creditor_id": row["creditor_id"],
         "expires_at": row["expires_at"],
     }
@@ -592,6 +737,7 @@ def _draft_row_to_dict(row: sqlite3.Row) -> dict:
 
 def create_draft(chat_id, owner_id, kind: str, amount_kopecks: int | None = None,
                  participants: list | None = None, creditor_id=None,
+                 shares: dict | None = None,
                  ttl_seconds: int = DRAFT_TTL_SECONDS) -> str:
     _ensure_db()
     now = time.time()
@@ -603,10 +749,12 @@ def create_draft(chat_id, owner_id, kind: str, amount_kopecks: int | None = None
         )
         conn.execute(
             """INSERT INTO drafts
-               (token, chat_id, owner_id, kind, amount_kopecks, participants, creditor_id, created_at, expires_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+               (token, chat_id, owner_id, kind, amount_kopecks, participants, shares,
+                creditor_id, created_at, expires_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (token, str(chat_id), str(owner_id), kind, amount_kopecks,
              json.dumps([str(p) for p in (participants or [])]),
+             json.dumps({str(k): int(v) for k, v in (shares or {}).items()}),
              str(creditor_id) if creditor_id is not None else None,
              now, now + ttl_seconds),
         )
@@ -655,13 +803,15 @@ def get_active_draft(chat_id, owner_id, kind: str | None = None) -> dict | None:
 
 def update_draft(token: str, **fields) -> bool:
     _ensure_db()
-    allowed = {"kind", "amount_kopecks", "participants", "creditor_id"}
+    allowed = {"kind", "amount_kopecks", "participants", "shares", "creditor_id"}
     updates, values = [], []
     for key, value in fields.items():
         if key not in allowed:
             continue
         if key == "participants":
             value = json.dumps([str(p) for p in (value or [])])
+        elif key == "shares":
+            value = json.dumps({str(k): int(v) for k, v in (value or {}).items()})
         elif key in ("creditor_id",) and value is not None:
             value = str(value)
         updates.append(f"{key} = ?")

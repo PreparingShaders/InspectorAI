@@ -7,7 +7,6 @@ from telegram.ext import ContextTypes, ConversationHandler
 
 from handlers.state import authorized_users
 import access
-from config import AUTH_QUESTION
 from utils import to_html, get_model_short_name
 
 

@@ -15,7 +15,7 @@ import access
 from full_stat_analyzer import get_data_for_full_analysis, _calculate_bmr
 from llm_service import process_llm
 from config import get_system_prompt_full_analysis
-from handlers.state import authorized_users, user_selected_model
+from handlers.state import authorized_users, get_selected_model
 from handlers.base import get_main_keyboard
 from nutrition import get_user_profile, update_user_profile, calculate_nutrition_plan
 
@@ -229,7 +229,7 @@ async def process_analysis(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 """
         await process_llm(
             update, context, prompt,
-            selected_model=user_selected_model.get(user_id),
+            selected_model=get_selected_model(user_id),
             mode="chat",
             system_prompt_override=get_system_prompt_full_analysis(),
             kind="full_analysis",

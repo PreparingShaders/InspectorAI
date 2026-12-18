@@ -1,7 +1,6 @@
 import pytest
 from unittest.mock import AsyncMock, MagicMock
 
-import transcription
 from transcription import (
     TranscriptionResult, TranscriptionService, _extract_json,
     GeminiTranscriptionProvider,

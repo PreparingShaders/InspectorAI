@@ -20,6 +20,10 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements-dev.txt
 
+      - name: Lint with ruff
+        run: |
+          ruff check .
+
       - name: Run tests
         env:
           InspectorGPT: "123456:TEST_TOKEN"
@@ -27,4 +31,4 @@ jobs:
           OPEN_ROUTER_API_KEY: "test-openrouter-key"
           ALLOWED_GROUP_IDS: ""
         run: |
-          python -m pytest -q
+          python -m pytest -q --cov=. --cov-config=.coveragerc --cov-report=term-missing

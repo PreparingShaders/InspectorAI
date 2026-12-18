@@ -6,7 +6,14 @@ import sqlite3
 from paths import SETTINGS_DB
 
 DB_FILE = SETTINGS_DB
-FIELDS = ("selected_model", "selected_nutrition_model", "selected_provider", "character")
+FIELDS = (
+    "selected_model",
+    "selected_nutrition_model",
+    "selected_provider",
+    "character",
+    "voice_replies",
+    "tts_voice",
+)
 
 
 def _connect() -> sqlite3.Connection:
@@ -19,13 +26,17 @@ def _connect() -> sqlite3.Connection:
                selected_model TEXT,
                selected_nutrition_model TEXT,
                selected_provider TEXT,
-               character TEXT
+               character TEXT,
+               voice_replies TEXT,
+               tts_voice TEXT
            )"""
     )
-    # Миграция старых БД, где ещё нет колонки character.
+    # Миграция старых БД, где ещё нет новых колонок.
     columns = {row["name"] for row in conn.execute("PRAGMA table_info(user_settings)")}
-    if "character" not in columns:
-        conn.execute("ALTER TABLE user_settings ADD COLUMN character TEXT")
+    missing = [field for field in FIELDS if field not in columns]
+    if missing:
+        for field in missing:
+            conn.execute(f"ALTER TABLE user_settings ADD COLUMN {field} TEXT")
         conn.commit()
     return conn
 

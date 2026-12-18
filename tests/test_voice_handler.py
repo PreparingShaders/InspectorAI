@@ -1,10 +1,11 @@
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 import pytest
 
 import access
 import config
+import transcription_cache
 from handlers import common_handlers
 from transcription import TranscriptionResult
 
@@ -20,7 +21,6 @@ def make_update(chat_type="supergroup", chat_id=-100, user_id=1, voice=None, aud
                 bot_status="administrator"):
     # В реальном боте любой написавший регистрируется в access до обработчиков.
     access.ensure_user(user_id)
-    media = voice if voice is not None else audio
     message = SimpleNamespace(
         message_id=10,
         message_thread_id=None,
@@ -125,3 +125,31 @@ async def test_audio_file_supported(monkeypatch):
 
     assert transcribe.await_args.args[1] == "audio/mpeg"
     assert "audio text" in update.message.reply_text.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_voice_uses_cached_transcription_without_download(monkeypatch):
+    monkeypatch.setattr(config, "ALLOWED_GROUP_IDS", set())
+    transcription_cache.save_cached_transcription(
+        "cached-voice-1",
+        TranscriptionResult("из кэша", "from cache", "ru", "gemini-2.5-flash"),
+    )
+    transcribe = AsyncMock()
+    monkeypatch.setattr(
+        common_handlers, "get_transcription_service",
+        lambda: SimpleNamespace(transcribe=transcribe),
+    )
+    handle_group = AsyncMock()
+    monkeypatch.setattr(common_handlers, "handle_group", handle_group)
+
+    voice = SimpleNamespace(
+        file_id="cached-file-1", file_unique_id="cached-voice-1",
+        duration=10, file_size=100,
+    )
+    update, context = make_update(voice=voice)
+    await common_handlers.handle_voice(update, context)
+
+    assert not transcribe.called
+    assert not context.bot.get_file.called
+    assert "из кэша" in update.message.reply_text.await_args.args[0]
+    handle_group.assert_awaited_once()

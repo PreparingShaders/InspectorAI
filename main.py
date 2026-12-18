@@ -31,18 +31,16 @@ from config import BOT_TOKEN
 from handlers.base import start # Импортируем напрямую start
 from handlers.help_handler import help_command
 from handlers.pro_handlers import pro_request_command
+from handlers.bug_handlers import bug_command
 from handlers.style_handlers import show_style_selection
+from handlers.tts_handlers import show_tts_settings
 from handlers.menu_handlers import show_main_menu
 from handlers.common_handlers import (
     show_model_selection, handle_private,
     handle_group, callback_handler, handle_voice,
 )
-from handlers.nutrition_handlers import (
-    profile_setup_handler,
-    show_nutrition_menu,
-)
+from handlers.nutrition_handlers import profile_setup_handler
 from handlers.workouts_handlers import (
-    show_workouts_menu,
     add_workout_conversation_handler,
     edit_workout_conversation_handler,
     run_workout_conversation_handler
@@ -64,7 +62,6 @@ from handlers.admin_handlers import (
     admin_block_command,
     admin_callback,
     admin_input_handler,
-    admin_panel_button,
     admin_panel_command,
     admin_pending_input_filter,
     admin_remove_command,
@@ -128,11 +125,13 @@ async def post_init(application):
             BotCommand("help", "Все команды и подсказки"),
             BotCommand("model", "Выбрать модель ИИ"),
             BotCommand("style", "Стиль общения"),
+            BotCommand("tts", "Озвучка ответов (вкл/выкл)"),
             BotCommand("profile", "Настроить профиль питания"),
             BotCommand("cancel", "Отменить текущее действие"),
             BotCommand("status", "Мой статус и остаток лимита"),
             BotCommand("limit", "Остаток дневного лимита"),
             BotCommand("pro", "Запросить подписку PRO"),
+            BotCommand("bug", "Сообщить о проблеме"),
             BotCommand("admin", "Админ-панель"),
         ])
     except Exception as e:
@@ -178,25 +177,22 @@ def main():
     app.add_handler(run_workout_conversation_handler)
     app.add_handler(full_stat_conversation_handler)
 
-    # 2. Основные команды и кнопки
+    # 2. Основные команды и кнопки. Внизу экрана — только кнопка «📋 Меню»,
+    # все разделы открываются из инлайн-меню (без дублирующих текстовых кнопок).
     app.add_handler(CommandHandler("start", start)) # Используем start напрямую
     app.add_handler(CommandHandler("menu", show_main_menu))
     app.add_handler(MessageHandler(filters.Regex(r'^📋 Меню$'), show_main_menu))
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("hide_menu", hide_menu))
-    app.add_handler(MessageHandler(filters.Regex('^🥗 Нутрициолог$'), show_nutrition_menu))
-    app.add_handler(MessageHandler(filters.Regex('^🏋️ Тренировки$'), show_workouts_menu))
-    app.add_handler(MessageHandler(filters.Regex('^🤖 Сменить модель$'), show_model_selection))
-    app.add_handler(MessageHandler(filters.Regex('^🎭 Стиль общения$'), show_style_selection))
-    
-    # Старые команды для обратной совместимости
     app.add_handler(CommandHandler("model", show_model_selection))
     app.add_handler(CommandHandler("style", show_style_selection))
+    app.add_handler(CommandHandler("tts", show_tts_settings))
 
     # 2.1. Лимиты, PRO и админ-панель
     app.add_handler(CommandHandler("status", limit_command))
     app.add_handler(CommandHandler("limit", limit_command))
     app.add_handler(CommandHandler("pro", pro_request_command))
+    app.add_handler(CommandHandler("bug", bug_command))
     app.add_handler(CommandHandler("admin", admin_panel_command))
     app.add_handler(CommandHandler("users", admin_users_command))
     app.add_handler(CommandHandler("add", admin_add_command))
@@ -208,11 +204,8 @@ def main():
     app.add_handler(CommandHandler("stats", admin_stats_command))
 
     # 3. Обработчики сообщений
-    # Админ-панель: кнопка на клавиатуре, ввод текста после «Добавить»/«Лимит»,
-    # инлайн-кнопки (adm:...). Должны идти раньше общих обработчиков.
-    app.add_handler(MessageHandler(filters.Regex(r"^🛠 Админ-панель$"), admin_panel_button))
-    app.add_handler(MessageHandler(filters.Regex(r"^👤 Мой статус$"), limit_command))
-    app.add_handler(MessageHandler(filters.Regex(r"^⭐ Запросить PRO$"), pro_request_command))
+    # Админ-панель: ввод текста после «Добавить»/«Лимит» и инлайн-кнопки (adm:...).
+    # Должны идти раньше общих обработчиков.
     app.add_handler(MessageHandler(
         filters.ChatType.PRIVATE & ~filters.COMMAND & admin_pending_input_filter,
         admin_input_handler,
@@ -225,11 +218,13 @@ def main():
         link_fixer_logic
     ), group=-1)
     app.add_handler(MessageHandler(
-        filters.ChatType.PRIVATE & (filters.TEXT | filters.FORWARDED | filters.CAPTION) & ~filters.COMMAND,
+        filters.ChatType.PRIVATE
+        & (filters.TEXT | filters.FORWARDED | filters.CAPTION | filters.PHOTO)
+        & ~filters.COMMAND,
         handle_private
     ))
     app.add_handler(MessageHandler(
-        filters.ChatType.GROUPS & filters.TEXT & ~filters.COMMAND,
+        filters.ChatType.GROUPS & (filters.TEXT | filters.PHOTO) & ~filters.COMMAND,
         handle_group
     ))
 

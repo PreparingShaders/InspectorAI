@@ -446,6 +446,7 @@ def _user_status_text(uid: int) -> str | None:
     full_cost = max(1, int(costs.get("full_analysis", 5)))
     trainer_cost = max(1, int(costs.get("trainer", 1)))
     voice_cost = max(1, int(costs.get("voice", 1)))
+    tts_cost = max(1, int(costs.get("tts", 2)))
 
     lines.append("ℹ️ <b>Что такое кредиты и запросы</b>")
     lines.append(
@@ -470,6 +471,7 @@ def _user_status_text(uid: int) -> str | None:
         full_n = remaining // full_cost
         trainer_n = remaining // trainer_cost
         voice_n = remaining // voice_cost
+        tts_n = remaining // tts_cost
         lines.append(
             f"На что хватит оставшихся {remaining} {_credits_word(remaining)}:"
         )
@@ -497,6 +499,10 @@ def _user_status_text(uid: int) -> str | None:
         lines.append(
             f"• 🎤 Голос/аудио — {voice_cost} {_credits_word(voice_cost)} "
             f"за минуту → ещё ~{voice_n} {_minutes_word(voice_n)}"
+        )
+        lines.append(
+            f"• 🔊 Озвучка ответа (TTS) — {tts_cost} {_credits_word(tts_cost)} "
+            f"за ответ → ещё ~{tts_n} {_requests_word(tts_n)}"
         )
     else:
         lines.append(
@@ -867,12 +873,11 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif action == "style" and len(parts) >= 4 and parts[2].isdigit():
             uid, key = int(parts[2]), parts[3]
             if key in config.PROMPT_CHARACTERS:
-                settings_store.save_setting(uid, "character", key)
                 try:
-                    from handlers.state import user_character
-                    user_character[uid] = key
+                    from handlers.state import set_user_character
+                    set_user_character(uid, key)
                 except Exception:
-                    pass
+                    settings_store.save_setting(uid, "character", key)
             text, kb = _user_card_view(uid)
             await _safe_edit(query, text, kb)
         elif action == "block":

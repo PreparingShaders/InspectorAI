@@ -7,12 +7,11 @@ from telegram.ext import ContextTypes
 
 import access
 import config
-from settings_store import save_setting
-from handlers.state import authorized_users, user_character
+from handlers.state import authorized_users, get_user_character, set_user_character
 
 
 def _current_style(user_id: int) -> str:
-    return config.normalize_character(user_character.get(int(user_id)))
+    return get_user_character(user_id)
 
 
 def _style_keyboard(current: str) -> InlineKeyboardMarkup:
@@ -69,8 +68,7 @@ async def handle_style_callback(update: Update, context: ContextTypes.DEFAULT_TY
     if key not in config.PROMPT_CHARACTERS:
         await query.answer("Неизвестный стиль.", show_alert=True)
         return True
-    user_character[user_id] = key
-    save_setting(user_id, "character", key)
+    set_user_character(user_id, key)
     title = config.PROMPT_CHARACTERS[key]["title"]
     await query.answer(f"Стиль: {title}")
     text, kb = _style_view(user_id)

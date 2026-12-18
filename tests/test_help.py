@@ -9,13 +9,14 @@ from handlers.help_handler import build_help_text, help_command
 
 def test_help_contains_commands_and_triggers():
     text = build_help_text()
-    for cmd in ("/start", "/help", "/model", "/profile", "/cancel"):
+    for cmd in ("/start", "/help", "/model", "/profile", "/cancel", "/tts"):
         assert cmd in text
     assert config.TRIGGERS[0] in text
     assert config.FINANCE_WORDS[0] in text
     assert config.NUTRITION_TRIGGERS[0] in text
     assert "баланс" in text and "история" in text and "вернуть долг" in text
     assert "голосов" in text.lower()
+    assert "Озвучка ответов" in text
 
 
 def test_help_pro_section():
