@@ -71,13 +71,14 @@ PHOTO_FACTCHECK_BATCH_DELAY = float(os.getenv("PHOTO_FACTCHECK_BATCH_DELAY", "1.
 
 # ─── Озвучка ответов (TTS) ────────────────────────────────
 # Основной движок — edge-tts (бесплатные нейроголоса Microsoft, без ключа),
-# запасной — gTTS (Google Translate TTS, без ключа). Gemini TTS можно включить
-# опционально через TTS_PROVIDER=gemini (на бесплатном ключе всего ~10 запросов
-# в день на модель, поэтому по умолчанию он не используется).
+# запасные — локальный SAPI Windows (полностью офлайн) и gTTS (Google Translate
+# TTS, без ключа). Gemini TTS можно включить опционально через
+# TTS_PROVIDER=gemini (на бесплатном ключе всего ~10 запросов в день на модель,
+# поэтому по умолчанию он не используется).
 TTS_PROVIDER = (os.getenv("TTS_PROVIDER", "edge") or "edge").strip().lower()
 TTS_FALLBACK_PROVIDERS = [
     p.strip().lower()
-    for p in os.getenv("TTS_FALLBACK_PROVIDERS", "gtts").split(",")
+    for p in os.getenv("TTS_FALLBACK_PROVIDERS", "sapi,gtts").split(",")
     if p.strip()
 ]
 TTS_TIMEOUT_SECONDS = float(os.getenv("TTS_TIMEOUT_SECONDS", "20"))
@@ -104,6 +105,13 @@ EDGE_TTS_VOICES = {
 }
 GTTS_VOICES = {
     "Google": "женский, стандартный голос Google Translate",
+}
+SAPI_VOICES = {
+    "Irina": "женский, локальный голос Windows (работает офлайн)",
+}
+# Имя голоса SAPI в системе (Windows: System.Speech).
+SAPI_VOICE_NAMES = {
+    "Irina": os.getenv("SAPI_VOICE", "Microsoft Irina Desktop"),
 }
 GEMINI_TTS_VOICES = {
     "Kore": "уверенный",
@@ -146,6 +154,8 @@ def get_tts_voices(provider: str | None = None) -> dict[str, str]:
         return GEMINI_TTS_VOICES
     if prov == "gtts":
         return GTTS_VOICES
+    if prov == "sapi":
+        return SAPI_VOICES
     return EDGE_TTS_VOICES
 
 

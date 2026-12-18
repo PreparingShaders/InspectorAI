@@ -14,9 +14,14 @@ import hashlib
 import html
 import io
 import logging
+import os
 import re
+import subprocess
+import sys
+import tempfile
 import time
 import wave
+from pathlib import Path
 
 import av
 
@@ -86,7 +91,7 @@ def _tts_providers() -> list[str]:
     providers: list[str] = []
     for raw in [config.TTS_PROVIDER, *config.TTS_FALLBACK_PROVIDERS]:
         name = (raw or "").strip().lower()
-        if name in ("edge", "gtts", "gemini") and name not in providers:
+        if name in ("edge", "sapi", "gtts", "gemini") and name not in providers:
             providers.append(name)
     return providers or ["edge"]
 
@@ -132,8 +137,24 @@ def _build_gemini_prompt(text: str) -> str:
 
 
 def _is_quota_error(error: Exception) -> bool:
-    text = str(error).lower()
+    text = (str(error) or type(error).__name__).lower()
     return any(m in text for m in ("429", "resource_exhausted", "quota", "rate limit"))
+
+
+def _provider_cooldown_seconds(error: Exception) -> float:
+    """Дольше не долбим провайдер, если он недоступен по сети/таймауту."""
+    if _is_quota_error(error):
+        return 1800.0
+    text = (str(error) or type(error).__name__).lower()
+    network_markers = (
+        "timeout", "timed out", "connect", "connection", "1006", "closed",
+        "network", "ssl", "dns", "probable cause", "unreachable",
+    )
+    if isinstance(error, (TimeoutError, ConnectionError, OSError)) or any(
+        m in text for m in network_markers
+    ):
+        return 300.0
+    return 30.0
 
 
 def _extract_audio(response) -> tuple[bytes, str]:
@@ -290,6 +311,60 @@ async def _synth_gtts(text: str, voice: str | None) -> tuple[bytes, int, str]:
     return ogg_bytes, duration, "gtts:Google"
 
 
+def _render_sapi(text: str, voice_key: str, timeout: float = 10.0) -> bytes:
+    """Озвучивает текст локальным голосом Windows (SAPI5) в WAV, без интернета."""
+    if sys.platform != "win32":
+        raise TTSError("SAPI доступен только в Windows")
+    voice_name = config.SAPI_VOICE_NAMES.get(voice_key, "Microsoft Irina Desktop")
+    script = (
+        "Add-Type -AssemblyName System.Speech; "
+        "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+        "$s.SelectVoice($env:TTS_SAPI_VOICE); "
+        "$s.SetOutputToWaveFile($env:TTS_SAPI_OUT); "
+        "try { $s.Speak($env:TTS_SAPI_TEXT) } finally { $s.Dispose() }"
+    )
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+            tmp_path = Path(tmp.name)
+        env = dict(os.environ)
+        env["TTS_SAPI_TEXT"] = text
+        env["TTS_SAPI_VOICE"] = voice_name
+        env["TTS_SAPI_OUT"] = str(tmp_path)
+        completed = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+            env=env, capture_output=True, timeout=timeout,
+        )
+        if completed.returncode != 0:
+            err = completed.stderr.decode("cp866", errors="ignore").strip()
+            raise TTSError(f"SAPI: {err[:200] or 'ошибка PowerShell'}")
+        data = tmp_path.read_bytes()
+    except subprocess.TimeoutExpired as e:
+        raise TTSError("SAPI: таймаут синтеза") from e
+    except FileNotFoundError as e:
+        raise TTSError("SAPI: powershell не найден") from e
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+    if not data:
+        raise TTSError("SAPI не вернул аудио")
+    return data
+
+
+async def _synth_sapi(text: str, voice: str | None) -> tuple[bytes, int, str]:
+    """Локальная офлайн-озвучка голосом Windows (SAPI5)."""
+    voice_key = config.normalize_tts_voice(voice or config.TTS_VOICE, provider="sapi")
+    timeout = max(2.0, min(10.0, float(config.TTS_PROVIDER_TIMEOUT_SECONDS)))
+    wav_bytes = await asyncio.to_thread(_render_sapi, text, voice_key, timeout)
+    ogg_bytes, duration = await asyncio.to_thread(
+        audio_to_ogg_opus, wav_bytes, "audio/wav",
+    )
+    return ogg_bytes, duration, f"sapi:{voice_key}"
+
+
 async def _synth_gemini(text: str, voice: str | None) -> tuple[bytes, int, str]:
     """Опциональный синтез через Gemini TTS (напрямую по GEMINI_API_KEY)."""
     from google.genai import types
@@ -327,6 +402,7 @@ async def _synth_gemini(text: str, voice: str | None) -> tuple[bytes, int, str]:
 
 _SYNTHESIZERS = {
     "edge": _synth_edge,
+    "sapi": _synth_sapi,
     "gtts": _synth_gtts,
     "gemini": _synth_gemini,
 }
@@ -375,8 +451,7 @@ async def _synthesize_prepared(text: str, voice: str | None = None) -> tuple[byt
                 logger.debug("Не удалось сохранить TTS в кэш: %s", e)
             return ogg_bytes, duration, label
         except Exception as e:
-            ttl = 1800.0 if _is_quota_error(e) else 30.0
-            _provider_retry_at[provider] = time.monotonic() + ttl
+            _provider_retry_at[provider] = time.monotonic() + _provider_cooldown_seconds(e)
             reason = str(e) or type(e).__name__
             logger.warning("TTS провайдер %s не сработал: %s", provider, reason)
             errors.append(f"{provider}: {reason}")

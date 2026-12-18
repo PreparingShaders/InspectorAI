@@ -86,10 +86,12 @@ def _make_update(user_id: int = USER_ID, chat_id: int = 555):
     )
 
 
-def test_default_tts_provider_is_free_edge_with_gtts_fallback():
+def test_default_tts_provider_is_free_edge_with_offline_fallbacks():
     assert config.TTS_PROVIDER == "edge"
     assert "gtts" in config.TTS_FALLBACK_PROVIDERS
+    assert "sapi" in config.TTS_FALLBACK_PROVIDERS
     assert list(config.get_tts_voices().keys()) == ["Svetlana", "Dmitry"]
+    assert list(config.get_tts_voices("sapi").keys()) == ["Irina"]
     assert config.normalize_tts_voice("dmitry") == "Dmitry"
     assert config.normalize_tts_voice("Kore") == "Svetlana"
     assert config.normalize_tts_voice("Kore", provider="gemini") == "Kore"
@@ -233,6 +235,51 @@ def test_synth_gtts_uses_russian_voice_and_mp3(monkeypatch):
     assert ogg == b"OggS-fake-mp3"
     assert duration == 3
     assert label == "gtts:Google"
+
+
+def test_synth_sapi_uses_local_voice_and_wav(monkeypatch):
+    captured = {}
+
+    def fake_render(text, voice_key, timeout=10.0):
+        captured["text"] = text
+        captured["voice"] = voice_key
+        return b"fake-wav"
+
+    monkeypatch.setattr(tts_service, "_render_sapi", fake_render)
+    monkeypatch.setattr(
+        tts_service, "audio_to_ogg_opus",
+        lambda data, mime: (b"OggS-" + data, 4),
+    )
+    ogg, duration, label = asyncio.run(tts_service._synth_sapi("Привет", "Irina"))
+    assert captured == {"text": "Привет", "voice": "Irina"}
+    assert ogg == b"OggS-fake-wav"
+    assert duration == 4
+    assert label == "sapi:Irina"
+
+
+def test_sapi_render_rejects_non_windows(monkeypatch):
+    monkeypatch.setattr(tts_service.sys, "platform", "linux")
+    with pytest.raises(tts_service.TTSError, match="Windows"):
+        tts_service._render_sapi("Привет", "Irina")
+
+
+@pytest.mark.asyncio
+async def test_synthesize_prepared_prefers_offline_sapi_after_edge_failure(monkeypatch):
+    monkeypatch.setattr(config, "TTS_PROVIDER", "edge")
+    monkeypatch.setattr(config, "TTS_FALLBACK_PROVIDERS", ["sapi", "gtts"])
+    edge = AsyncMock(side_effect=tts_service.TTSError("edge timed out"))
+    sapi = AsyncMock(return_value=(b"OggS-sapi", 2, "sapi:Irina"))
+    gtts = AsyncMock(return_value=(b"OggS-gtts", 2, "gtts:Google"))
+    monkeypatch.setitem(tts_service._SYNTHESIZERS, "edge", edge)
+    monkeypatch.setitem(tts_service._SYNTHESIZERS, "sapi", sapi)
+    monkeypatch.setitem(tts_service._SYNTHESIZERS, "gtts", gtts)
+
+    ogg, duration, label = await tts_service._synthesize_prepared("Офлайн текст", "Svetlana")
+    assert (ogg, duration, label) == (b"OggS-sapi", 2, "sapi:Irina")
+    assert edge.await_count == 1 and sapi.await_count == 1
+    gtts.assert_not_awaited()
+    # Сетевой таймаут уводит edge в долгий cooldown, чтобы не ждать его каждый раз.
+    assert tts_service._provider_retry_at["edge"] > time.monotonic() + 60
 
 
 @pytest.mark.asyncio
