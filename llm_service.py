@@ -316,13 +316,20 @@ async def _safe_edit_status(context, chat_id: int, status_msg, text: str) -> Non
 
 
 async def _send_voice_if_enabled(update, context, text: str, thread_id: int | None) -> None:
-    """Если у пользователя включена озвучка — ставит голосовое в фон.
+    """Если у администратора включена озвучка — ставит голосовое в фон.
 
-    Озвучка не должна задерживать текстовый ответ и блокировать обработку
-    следующих сообщений чата: синтез и отправка идут отдельной задачей
-    с собственными таймаутами.
+    Проверка дешёвая и идёт до импорта тяжёлого tts_service (PyAV и т.п.):
+    если озвучка выключена, никакие ресурсы на неё не тратятся. Озвучка
+    не задерживает текстовый ответ и не блокирует обработку чата.
     """
+    user = getattr(update, "effective_user", None)
+    user_id = getattr(user, "id", None)
+    if not isinstance(user_id, int):
+        return
     try:
+        from handlers.state import get_voice_replies
+        if not get_voice_replies(user_id):
+            return
         from tts_service import schedule_voice_reply
         schedule_voice_reply(update, context, text, thread_id=thread_id)
     except Exception as e:

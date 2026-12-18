@@ -125,7 +125,6 @@ async def post_init(application):
             BotCommand("help", "Все команды и подсказки"),
             BotCommand("model", "Выбрать модель ИИ"),
             BotCommand("style", "Стиль общения"),
-            BotCommand("tts", "Озвучка ответов (вкл/выкл)"),
             BotCommand("profile", "Настроить профиль питания"),
             BotCommand("cancel", "Отменить текущее действие"),
             BotCommand("status", "Мой статус и остаток лимита"),

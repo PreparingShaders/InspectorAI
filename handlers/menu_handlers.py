@@ -11,6 +11,7 @@ import access
 import config
 from handlers.state import (
     authorized_users,
+    can_use_tts,
     get_tts_voice,
     get_user_character,
     get_voice_replies,
@@ -39,15 +40,18 @@ def main_menu_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
             InlineKeyboardButton("🎭 Стиль общения", callback_data="menu:style"),
             InlineKeyboardButton("👤 Мой статус", callback_data="menu:status"),
         ],
-        [
+        [InlineKeyboardButton("🐞 Сообщить о проблеме", callback_data="menu:bug")],
+    ]
+    # Озвучка — экспериментальная фича только для администраторов.
+    show_tts = can_use_tts(user_id)
+    if show_tts:
+        rows.insert(3, [
             InlineKeyboardButton(
                 "🔊 Озвучка ответов: "
                 + ("вкл" if get_voice_replies(user_id) else "выкл"),
                 callback_data="menu:tts",
             ),
-        ],
-        [InlineKeyboardButton("🐞 Сообщить о проблеме", callback_data="menu:bug")],
-    ]
+        ])
     if access.is_admin(user_id):
         rows.append([InlineKeyboardButton("🛠 Админ-панель", callback_data="menu:admin")])
     elif not access.is_pro(user_id):
@@ -60,17 +64,18 @@ def main_menu_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
     style_key = get_user_character(user_id)
     style_meta = config.PROMPT_CHARACTERS[style_key]
     greeting = f"Привет, {html.escape(name)}! " if name else ""
-    voice_line = (
-        f"🔊 Озвучка ответов: включена (голос {html.escape(get_tts_voice(user_id))})"
-        if get_voice_replies(user_id)
-        else "🔊 Озвучка ответов: выключена"
-    )
     text = (
         "<b>📋 Главное меню</b>\n\n"
         f"{greeting}Выбери раздел:\n"
-        f"🎭 Стиль общения: {style_meta['emoji']} {style_meta['title']}\n"
-        f"{voice_line}"
+        f"🎭 Стиль общения: {style_meta['emoji']} {style_meta['title']}"
     )
+    if show_tts:
+        voice_line = (
+            f"🔊 Озвучка ответов: включена (голос {html.escape(get_tts_voice(user_id))})"
+            if get_voice_replies(user_id)
+            else "🔊 Озвучка ответов: выключена"
+        )
+        text += f"\n{voice_line}"
     return text, InlineKeyboardMarkup(rows)
 
 

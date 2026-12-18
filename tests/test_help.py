@@ -9,14 +9,16 @@ from handlers.help_handler import build_help_text, help_command
 
 def test_help_contains_commands_and_triggers():
     text = build_help_text()
-    for cmd in ("/start", "/help", "/model", "/profile", "/cancel", "/tts"):
+    for cmd in ("/start", "/help", "/model", "/profile", "/cancel"):
         assert cmd in text
+    # Озвучка — экспериментальная админская фича, обычным пользователям не показывается.
+    assert "/tts" not in text
+    assert "Озвучка ответов" not in text
     assert config.TRIGGERS[0] in text
     assert config.FINANCE_WORDS[0] in text
     assert config.NUTRITION_TRIGGERS[0] in text
     assert "баланс" in text and "история" in text and "вернуть долг" in text
     assert "голосов" in text.lower()
-    assert "Озвучка ответов" in text
 
 
 def test_help_pro_section():
@@ -26,6 +28,7 @@ def test_help_pro_section():
     assert "Подписка PRO" in pro and "безлимит" in pro.lower()
     admin = build_help_text(is_admin=True, is_pro=True)
     assert "pro" in admin
+    assert "/tts" in admin and "Озвучка ответов" in admin
 
 
 @pytest.mark.asyncio

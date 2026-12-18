@@ -5,6 +5,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+import config
 from config import ALLOWED_USER_IDS, normalize_character, normalize_tts_voice, TTS_VOICE
 import access
 from settings_store import load_all_settings, save_setting
@@ -39,7 +40,10 @@ def load_user_settings() -> None:
         if row.get("character"):
             user_character[uid] = normalize_character(row["character"])
         if str(row.get("voice_replies") or "").lower() in ("1", "true", "yes", "on"):
-            user_voice_replies[uid] = True
+            # Поднимаем флаг только для тех, кому озвучка разрешена сейчас;
+            # у остальных (обычных пользователей) он не должен тратить ресурсы.
+            if can_use_tts(uid):
+                user_voice_replies[uid] = True
         if row.get("tts_voice"):
             user_tts_voice[uid] = normalize_tts_voice(row["tts_voice"])
 
@@ -97,12 +101,28 @@ def set_user_character(user_id: int, key: str) -> None:
     save_setting(uid, "character", normalized)
 
 
+def can_use_tts(user_id: int) -> bool:
+    """Кому доступна озвучка ответов (по умолчанию — только администраторам)."""
+    if not isinstance(user_id, int):
+        return False
+    if config.TTS_ADMIN_ONLY:
+        return access.is_admin(user_id)
+    return access.is_authorized(user_id)
+
+
 def get_voice_replies(user_id: int) -> bool:
-    return bool(user_voice_replies.get(int(user_id), False))
+    """Включена ли озвучка у пользователя (с учётом админ-ограничения)."""
+    uid = int(user_id)
+    # Быстрый выход для всех, у кого озвучка не включена: без запросов к БД.
+    if not user_voice_replies.get(uid, False):
+        return False
+    return can_use_tts(uid)
 
 
 def set_voice_replies(user_id: int, enabled: bool) -> None:
     uid = int(user_id)
+    if enabled and not can_use_tts(uid):
+        raise PermissionError("Озвучка ответов доступна только администраторам.")
     if enabled:
         user_voice_replies[uid] = True
     else:

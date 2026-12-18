@@ -24,7 +24,7 @@ from nutrition import (
     add_food_log,
 )
 from .state import (
-    authorized_users, get_selected_model, get_selected_nutrition_model
+    authorized_users, get_selected_model, get_selected_nutrition_model, get_voice_replies
 )
 from .base import (
     cancel_conversation, get_main_keyboard, parse_llm_json, format_meal_data_for_display
@@ -452,25 +452,26 @@ async def handle_nutrition_photo(update: Update, context: ContextTypes.DEFAULT_T
             ]
         ]
         await status_msg.edit_text(f"{formatted_text}\n\nСохранить этот прием пищи?", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="HTML")
-        try:
-            from tts_service import schedule_voice_reply
-            speech_parts = []
-            comment = meal_data.get("comment")
-            if comment:
-                speech_parts.append(html.unescape(str(comment)))
-            speech_parts.append(
-                "Оценка КБЖУ: "
-                f"калории {meal_data.get('calories', 0)}, "
-                f"белки {meal_data.get('proteins', 0)} граммов, "
-                f"жиры {meal_data.get('fats', 0)} граммов, "
-                f"углеводы {meal_data.get('carbs', 0)} граммов."
-            )
-            schedule_voice_reply(
-                update, context, "\n".join(speech_parts),
-                thread_id=getattr(message, "message_thread_id", None),
-            )
-        except Exception as e:
-            logging.warning("Не удалось озвучить анализ еды: %s", e)
+        if get_voice_replies(user_id):
+            try:
+                from tts_service import schedule_voice_reply
+                speech_parts = []
+                comment = meal_data.get("comment")
+                if comment:
+                    speech_parts.append(html.unescape(str(comment)))
+                speech_parts.append(
+                    "Оценка КБЖУ: "
+                    f"калории {meal_data.get('calories', 0)}, "
+                    f"белки {meal_data.get('proteins', 0)} граммов, "
+                    f"жиры {meal_data.get('fats', 0)} граммов, "
+                    f"углеводы {meal_data.get('carbs', 0)} граммов."
+                )
+                schedule_voice_reply(
+                    update, context, "\n".join(speech_parts),
+                    thread_id=getattr(message, "message_thread_id", None),
+                )
+            except Exception as e:
+                logging.warning("Не удалось озвучить анализ еды: %s", e)
     else:
         await status_msg.edit_text("Не удалось распознать КБЖУ в ответе. Попробуйте еще раз.")
 

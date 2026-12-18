@@ -87,6 +87,7 @@ def _make_update(user_id: int = USER_ID, chat_id: int = 555):
 
 
 def test_default_tts_provider_is_free_edge_with_offline_fallbacks():
+    assert config.TTS_ADMIN_ONLY is True
     assert config.TTS_PROVIDER == "edge"
     assert "gtts" in config.TTS_FALLBACK_PROVIDERS
     assert "sapi" in config.TTS_FALLBACK_PROVIDERS
@@ -156,15 +157,25 @@ def test_tts_cache_roundtrip_ttl_and_cleanup():
 
 
 def test_tts_settings_persist_and_survive_reload():
-    settings_store.save_setting(USER_ID, "voice_replies", "1")
-    settings_store.save_setting(USER_ID, "tts_voice", "dmitry")
+    admin_id = config.ALLOWED_USER_IDS[0]
+    settings_store.save_setting(admin_id, "voice_replies", "1")
+    settings_store.save_setting(admin_id, "tts_voice", "dmitry")
     rows = settings_store.load_all_settings()
-    assert rows[USER_ID]["voice_replies"] == "1"
-    assert rows[USER_ID]["tts_voice"] == "dmitry"
+    assert rows[admin_id]["voice_replies"] == "1"
+    assert rows[admin_id]["tts_voice"] == "dmitry"
 
     state_handlers.load_user_settings()
-    assert state_handlers.get_voice_replies(USER_ID) is True
-    assert state_handlers.get_tts_voice(USER_ID) == "Dmitry"
+    assert state_handlers.get_voice_replies(admin_id) is True
+    assert state_handlers.get_tts_voice(admin_id) == "Dmitry"
+
+
+def test_loaded_voice_flag_ignored_for_regular_users():
+    regular_id = 987650
+    access.add_user(regular_id)
+    settings_store.save_setting(regular_id, "voice_replies", "1")
+    state_handlers.load_user_settings()
+    assert state_handlers.get_voice_replies(regular_id) is False
+    assert regular_id not in state_handlers.user_voice_replies
 
 
 def test_settings_migration_adds_voice_columns(tmp_path, monkeypatch):
@@ -327,8 +338,35 @@ async def test_hanging_provider_times_out_and_switches_to_fallback(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_tts_admin_only_blocks_regular_users_and_spends_nothing(monkeypatch):
+    regular_id = 987601
+    access.add_user(regular_id)
+    assert state_handlers.can_use_tts(regular_id) is False
+    with pytest.raises(PermissionError):
+        state_handlers.set_voice_replies(regular_id, True)
+
+    # Даже если флаг остался в памяти от прошлых версий — озвучка не включается.
+    state_handlers.user_voice_replies[regular_id] = True
+    assert state_handlers.get_voice_replies(regular_id) is False
+
+    q = SimpleNamespace(
+        from_user=SimpleNamespace(id=regular_id),
+        data="tts:toggle",
+        answer=AsyncMock(),
+        edit_message_text=AsyncMock(),
+    )
+    await th.handle_tts_callback(SimpleNamespace(callback_query=q), SimpleNamespace())
+    assert q.answer.await_args.kwargs.get("show_alert") is True
+    q.edit_message_text.assert_not_awaited()
+
+    context = SimpleNamespace(bot=SimpleNamespace(send_voice=AsyncMock(), send_message=AsyncMock()))
+    assert tts_service.schedule_voice_reply(_make_update(regular_id), context, "Привет") is None
+    assert not tts_service._background_tasks
+
+
+@pytest.mark.asyncio
 async def test_schedule_voice_reply_does_not_block_caller(monkeypatch):
-    access.add_user(USER_ID)
+    access.add_user(USER_ID, role="admin")
     access.set_daily_limit(USER_ID, 10)
     state_handlers.set_voice_replies(USER_ID, True)
     gate = asyncio.Event()
@@ -350,7 +388,7 @@ async def test_schedule_voice_reply_does_not_block_caller(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_maybe_send_voice_reply_disabled_does_nothing(monkeypatch):
-    access.add_user(USER_ID)
+    access.add_user(USER_ID, role="admin")
     synth = AsyncMock()
     monkeypatch.setattr(tts_service, "_synthesize_prepared", synth)
     context = SimpleNamespace(bot=SimpleNamespace(send_voice=AsyncMock(), send_message=AsyncMock()))
@@ -362,7 +400,7 @@ async def test_maybe_send_voice_reply_disabled_does_nothing(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_maybe_send_voice_reply_charges_two_credits_and_sends_ogg(monkeypatch):
-    access.add_user(USER_ID)
+    access.add_user(USER_ID, role="admin")
     access.set_daily_limit(USER_ID, 10)
     state_handlers.set_voice_replies(USER_ID, True)
     state_handlers.set_tts_voice(USER_ID, "Dmitry")
@@ -387,7 +425,7 @@ async def test_maybe_send_voice_reply_charges_two_credits_and_sends_ogg(monkeypa
 
 @pytest.mark.asyncio
 async def test_maybe_send_voice_reply_refunds_on_failure(monkeypatch):
-    access.add_user(USER_ID)
+    access.add_user(USER_ID, role="admin")
     access.set_daily_limit(USER_ID, 10)
     state_handlers.set_voice_replies(USER_ID, True)
     monkeypatch.setattr(
@@ -407,6 +445,7 @@ async def test_maybe_send_voice_reply_refunds_on_failure(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_maybe_send_voice_reply_reports_when_voice_hits_daily_limit(monkeypatch):
+    monkeypatch.setattr(config, "TTS_ADMIN_ONLY", False)
     access.add_user(USER_ID)
     access.set_daily_limit(USER_ID, 1)
     state_handlers.set_voice_replies(USER_ID, True)
@@ -473,7 +512,7 @@ async def test_tts_menu_callbacks_toggle_and_select_voice():
     assert q3.answer.await_args.kwargs.get("show_alert") is True
 
 
-def test_main_menu_shows_tts_status_and_button():
+def test_main_menu_shows_tts_only_for_admins():
     uid = config.ALLOWED_USER_IDS[0]
     text, kb = main_menu_view(uid)
     callbacks = [btn.callback_data for row in kb.inline_keyboard for btn in row]
@@ -487,10 +526,17 @@ def test_main_menu_shows_tts_status_and_button():
     assert "menu:tts" in callbacks2
     assert "Озвучка ответов: включена" in text2
 
+    regular_id = 987602
+    access.add_user(regular_id)
+    regular_text, regular_kb = main_menu_view(regular_id)
+    regular_cb = [btn.callback_data for row in regular_kb.inline_keyboard for btn in row]
+    assert "menu:tts" not in regular_cb
+    assert "Озвучка ответов" not in regular_text
+
 
 @pytest.mark.asyncio
 async def test_tts_subcharge_does_not_conflict_with_inflight_main_request(monkeypatch):
-    access.add_user(USER_ID)
+    access.add_user(USER_ID, role="admin")
     access.set_daily_limit(USER_ID, 10)
     monkeypatch.setattr(config, "REQUEST_COOLDOWN_SECONDS", 0.0)
     main_ticket = await usage_limits.begin(USER_ID, "chat")
@@ -508,7 +554,7 @@ async def test_tts_subcharge_does_not_conflict_with_inflight_main_request(monkey
 
 @pytest.mark.asyncio
 async def test_process_llm_sends_voice_reply_when_enabled(monkeypatch):
-    access.add_user(USER_ID)
+    access.add_user(USER_ID, role="admin")
     access.set_daily_limit(USER_ID, 10)
     state_handlers.set_voice_replies(USER_ID, True)
     llm_service.chat_histories._data.clear()

@@ -11,6 +11,7 @@ import access
 import config
 from handlers.state import (
     authorized_users,
+    can_use_tts,
     get_tts_voice,
     get_voice_replies,
     set_tts_voice,
@@ -106,6 +107,11 @@ async def show_tts_settings(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     if user.id not in authorized_users:
         await update.effective_message.reply_text(access.auth_denied_text(user.id))
         return
+    if not can_use_tts(user.id):
+        await update.effective_message.reply_text(
+            "🔇 Озвучка ответов — экспериментальная функция только для администраторов."
+        )
+        return
     text, kb = _tts_view(user.id)
     await _edit_or_send(update, text, kb)
 
@@ -121,6 +127,11 @@ async def handle_tts_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
     user_id = query.from_user.id
     if user_id not in authorized_users:
         await query.answer(access.auth_denied_text(user_id), show_alert=True)
+        return True
+    if not can_use_tts(user_id):
+        await query.answer(
+            "🔇 Озвучка ответов доступна только администраторам.", show_alert=True,
+        )
         return True
 
     action = data.split(":", 2)[1] if ":" in data else ""

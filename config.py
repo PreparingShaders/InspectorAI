@@ -81,6 +81,9 @@ TTS_FALLBACK_PROVIDERS = [
     for p in os.getenv("TTS_FALLBACK_PROVIDERS", "sapi,gtts").split(",")
     if p.strip()
 ]
+# Озвучка — экспериментальная фича только для администраторов (1); обычным
+# пользователям недоступна и не создаёт фоновых задач. 0 — разрешить всем.
+TTS_ADMIN_ONLY = os.getenv("TTS_ADMIN_ONLY", "1").strip().lower() in ("1", "true", "yes", "on")
 TTS_TIMEOUT_SECONDS = float(os.getenv("TTS_TIMEOUT_SECONDS", "20"))
 # Сколько максимум ждать один TTS-движок (edge/gtts/gemini) и отправку голосового.
 TTS_PROVIDER_TIMEOUT_SECONDS = float(os.getenv("TTS_PROVIDER_TIMEOUT_SECONDS", "12"))
