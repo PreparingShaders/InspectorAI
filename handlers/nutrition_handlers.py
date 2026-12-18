@@ -24,7 +24,7 @@ from nutrition import (
     add_food_log,
 )
 from .state import (
-    authorized_users, user_selected_model, user_selected_nutrition_model
+    authorized_users, get_selected_model, get_selected_nutrition_model, get_voice_replies
 )
 from .base import (
     cancel_conversation, get_main_keyboard, parse_llm_json, format_meal_data_for_display
@@ -178,7 +178,7 @@ async def get_recipe_suggestion(update: Update, context: ContextTypes.DEFAULT_TY
 Говори на русском языке, кратко и по делу. Твой тон — заботливый профессионал.
 """
     await update.effective_message.reply_text("🤔 Анализирую ваш рацион и думаю, что предложить... один момент.")
-    model_to_use = user_selected_model.get(user_id)
+    model_to_use = get_selected_model(user_id)
     await process_llm(update, context, prompt, mode="chat", selected_model=model_to_use)
 
 
@@ -433,7 +433,7 @@ async def handle_nutrition_photo(update: Update, context: ContextTypes.DEFAULT_T
     photo_file = await photo.get_file()
     image_data = await photo_file.download_as_bytearray()
     
-    model_to_use = user_selected_nutrition_model.get(user_id)
+    model_to_use = get_selected_nutrition_model(user_id)
     llm_response, used_model_path = await process_llm(
         update, context, raw_text, mode="nutrition", image_data=image_data,
         selected_model=model_to_use,
@@ -452,6 +452,26 @@ async def handle_nutrition_photo(update: Update, context: ContextTypes.DEFAULT_T
             ]
         ]
         await status_msg.edit_text(f"{formatted_text}\n\nСохранить этот прием пищи?", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="HTML")
+        if get_voice_replies(user_id):
+            try:
+                from tts_service import schedule_voice_reply
+                speech_parts = []
+                comment = meal_data.get("comment")
+                if comment:
+                    speech_parts.append(html.unescape(str(comment)))
+                speech_parts.append(
+                    "Оценка КБЖУ: "
+                    f"калории {meal_data.get('calories', 0)}, "
+                    f"белки {meal_data.get('proteins', 0)} граммов, "
+                    f"жиры {meal_data.get('fats', 0)} граммов, "
+                    f"углеводы {meal_data.get('carbs', 0)} граммов."
+                )
+                schedule_voice_reply(
+                    update, context, "\n".join(speech_parts),
+                    thread_id=getattr(message, "message_thread_id", None),
+                )
+            except Exception as e:
+                logging.warning("Не удалось озвучить анализ еды: %s", e)
     else:
         await status_msg.edit_text("Не удалось распознать КБЖУ в ответе. Попробуйте еще раз.")
 
@@ -485,7 +505,6 @@ async def handle_nutrition_callback(update: Update, context: ContextTypes.DEFAUL
     """Handles callbacks related to nutrition menu."""
     query = update.callback_query
     data = query.data
-    user_id = query.from_user.id
 
     if not data.startswith("nutrition_") and data != "main_menu":
         return False

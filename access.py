@@ -8,6 +8,7 @@ ID из config.ALLOWED_USER_IDS при первом запуске станов�
 from __future__ import annotations
 
 import sqlite3
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
@@ -26,6 +27,19 @@ SELF_REGISTERED = 0
 # поэтому старые проверки `user_id in authorized_users` работают без изменений
 # и сразу видят результат админ-команд.
 _active_ids: set[int] = set()
+
+# Кэш пользователей, чтобы не ходить в SQLite по несколько раз за один апдейт.
+# Все изменения через функции этого модуля сбрасывают запись из кэша.
+_USER_CACHE_TTL = 30.0
+_user_cache: dict[int, tuple[float, User | None]] = {}
+
+
+def invalidate_user_cache(user_id: int | None = None) -> None:
+    """Сбрасывает кэш пользователя (или весь кэш, если user_id не указан)."""
+    if user_id is None:
+        _user_cache.clear()
+    else:
+        _user_cache.pop(int(user_id), None)
 
 
 def _now_iso() -> str:
@@ -186,16 +200,24 @@ def init(allowed_user_ids: Iterable[int]) -> set[int]:
             pass
     _active_ids.clear()
     _active_ids.update(int(r["user_id"]) for r in rows)
+    invalidate_user_cache()
     return _active_ids
 
 
 def get_user(user_id: int) -> User | None:
+    uid = int(user_id)
+    now = time.monotonic()
+    cached = _user_cache.get(uid)
+    if cached is not None and now - cached[0] < _USER_CACHE_TTL:
+        return cached[1]
     with _db() as conn:
         _ensure_schema(conn)
         row = conn.execute(
-            "SELECT * FROM users WHERE user_id = ?", (int(user_id),)
+            "SELECT * FROM users WHERE user_id = ?", (uid,)
         ).fetchone()
-    return _row_to_user(row) if row else None
+    user = _row_to_user(row) if row else None
+    _user_cache[uid] = (now, user)
+    return user
 
 
 def is_authorized(user_id: int) -> bool:
@@ -306,6 +328,7 @@ def ensure_user(user_id: int, *, username: str | None = None,
                     "SELECT * FROM users WHERE user_id = ?", (uid,)
                 ).fetchone()
             user = _row_to_user(row)
+    invalidate_user_cache(uid)
     if user is None:
         _active_ids.discard(uid)
         return None
@@ -370,6 +393,7 @@ def add_user(user_id: int, *, role: str = "user", username: str | None = None,
             (int(user_id), username, first_name, role, daily_limit, added_by, _now_iso()),
         )
     _active_ids.add(int(user_id))
+    invalidate_user_cache(user_id)
 
 
 def remove_user(user_id: int) -> bool:
@@ -382,6 +406,7 @@ def remove_user(user_id: int) -> bool:
         changed = cur.rowcount > 0
         conn.execute("DELETE FROM pro_requests WHERE user_id = ?", (int(user_id),))
     _active_ids.discard(int(user_id))
+    invalidate_user_cache(user_id)
     return changed
 
 
@@ -411,6 +436,7 @@ def set_blocked(user_id: int, blocked: bool, *,
         _active_ids.discard(uid)
     else:
         _active_ids.add(uid)
+    invalidate_user_cache(uid)
 
 
 def set_role(user_id: int, role: str) -> bool:
@@ -426,6 +452,7 @@ def set_role(user_id: int, role: str) -> bool:
             conn.execute(
                 "DELETE FROM pro_requests WHERE user_id = ?", (int(user_id),)
             )
+    invalidate_user_cache(user_id)
     return changed
 
 
@@ -439,6 +466,7 @@ def set_daily_limit(user_id: int, limit: int | None) -> bool:
             (limit, int(user_id)),
         )
         changed = cur.rowcount > 0
+    invalidate_user_cache(user_id)
     return changed
 
 
@@ -460,4 +488,5 @@ def delete_user(user_id: int) -> bool:
                 (uid, _now_iso()),
             )
     _active_ids.discard(uid)
+    invalidate_user_cache(uid)
     return changed

@@ -18,17 +18,21 @@ import llm_service
 import usage_limits
 from llm_service import process_llm, update_model_mappings
 from transcription import get_transcription_service
-from factcheck import handle_factcheck_callback
-from settings_store import save_setting
+from transcription_cache import get_cached_transcription, save_cached_transcription
+from factcheck import handle_factcheck_callback, pop_pending_context
+from handlers.bug_handlers import handle_bug_text
 from utils import get_model_short_name, handle_linkfix_callback
 from handlers.state import (
-    authorized_users, user_selected_model, user_selected_nutrition_model, user_selected_provider
+    authorized_users, user_selected_model, user_selected_nutrition_model,
+    get_selected_model, set_selected_model, set_selected_nutrition_model,
 )
 from handlers.finance_handlers import handle_group_finance, handle_finance_callback
 from handlers.style_handlers import handle_style_callback
+from handlers.tts_handlers import handle_tts_callback
 from handlers.menu_handlers import handle_menu_callback
 from handlers.nutrition_handlers import handle_nutrition_photo, confirm_meal_callback, handle_nutrition_callback
 from handlers.workouts_handlers import handle_workouts_callback # Новый импорт
+from handlers import image_factcheck
 
 logger = logging.getLogger(__name__)
 
@@ -97,16 +101,48 @@ async def handle_private(update: Update, context: ContextTypes.DEFAULT_TYPE, voi
         return
 
     raw_text = voice_text or message.text or message.caption or ""
+    chat_id = update.effective_chat.id
     photo = message.photo[-1] if message.photo else None
-    
+
+    if raw_text and await handle_bug_text(update, context, raw_text):
+        return
+
+    # Фото из альбома, который уже ушёл нутрициологу, фактчеку не отдаём.
+    if photo and image_factcheck.is_food_photo_group(update):
+        return
+
+    pending_query = pop_pending_context(chat_id, user_id) if raw_text else None
+    if pending_query is not None and raw_text:
+        await process_llm(
+            update, context,
+            f"Исходное утверждение: {pending_query}\nУточнение/контекст: {raw_text}",
+            selected_model=get_selected_model(user_id),
+            mode="inspector",
+            thread_id=message.message_thread_id,
+            skip_cooldown=True,
+        )
+        return
+
+    # Приоритет фото №1: Нутрициолог — если в подписи есть триггер еды,
+    # не спрашиваем, какое фото проверять, а сразу обрабатываем как еду.
+    if photo and any(word in raw_text.lower() for word in NUTRITION_TRIGGERS):
+        image_factcheck.mark_food_photo(update)
+        await handle_nutrition_photo(update, context)
+        return
+
     final_prompt = raw_text
     mode = "chat"
 
-    # Приоритет №1: Режим "Инспектор"
+    # Приоритет №2: Режим "Инспектор"
     is_inspector_trigger = bool(message.forward_origin) or \
-                           any(word in raw_text.lower() for word in CHECK_WORDS) or \
-                           (message.reply_to_message and any(word in raw_text.lower() for word in CHECK_WORDS))
-                           
+                           any(word in raw_text.lower() for word in CHECK_WORDS)
+
+    # Фото: запускаем фактчек, если это триггер инспектора или продолжение
+    # уже собираемого альбома/серии фото (тогда покажем выбор фото).
+    if photo and (is_inspector_trigger or image_factcheck.has_pending_photo(update)):
+        await image_factcheck.handle_photo_factcheck(update, context, photo, raw_text)
+        return
+
     if is_inspector_trigger:
         mode = "inspector"
         if message.reply_to_message:
@@ -114,11 +150,6 @@ async def handle_private(update: Update, context: ContextTypes.DEFAULT_TYPE, voi
             final_prompt = f"Контекст: {reply_text}\nВопрос: {raw_text}"
         # Если это форвард или обычное сообщение с триггером, final_prompt уже raw_text
     else:
-        # Приоритет №2: Режим "Нутрициолог" (только если не Инспектор)
-        if photo and any(word in raw_text.lower() for word in NUTRITION_TRIGGERS):
-            await handle_nutrition_photo(update, context)
-            return # Нутрициолог обрабатывает запрос и завершает выполнение
-        
         # Приоритет №3: Режим "Чат" (если не Инспектор и не Нутрициолог)
         if message.reply_to_message:
             context_text = message.reply_to_message.text or message.reply_to_message.caption or ""
@@ -127,7 +158,7 @@ async def handle_private(update: Update, context: ContextTypes.DEFAULT_TYPE, voi
     if final_prompt:
         await process_llm(
             update, context, final_prompt,
-            selected_model=user_selected_model.get(user_id),
+            selected_model=get_selected_model(user_id),
             mode=mode,
             skip_cooldown=bool(voice_text),
         )
@@ -143,19 +174,63 @@ async def handle_group(update: Update, context: ContextTypes.DEFAULT_TYPE, voice
         return
     
     raw_text = voice_text or message.text or message.caption or ""
-    
-    if await handle_group_finance(update, context, raw_text):
+    photo = message.photo[-1] if message.photo else None
+
+    if raw_text and await handle_bug_text(update, context, raw_text):
+        return
+
+    # Фото из «еда»-альбома не должно попадать в фактчек.
+    if photo and image_factcheck.is_food_photo_group(update):
         return
 
     trigger_pattern = rf"^({'|'.join(map(re.escape, TRIGGERS))})\b"
+
+    pending_query = pop_pending_context(update.effective_chat.id, user.id) if raw_text else None
+    if pending_query is not None and raw_text:
+        clarification = raw_text
+        if re.search(trigger_pattern, raw_text.lower()):
+            clarification = re.sub(trigger_pattern, '', raw_text, flags=re.IGNORECASE).strip().lstrip(',. ') or raw_text
+        await process_llm(
+            update, context,
+            f"Исходное утверждение: {pending_query}\nУточнение/контекст: {clarification}",
+            selected_model=get_selected_model(user.id),
+            mode="inspector",
+            thread_id=message.message_thread_id,
+            skip_cooldown=True,
+        )
+        return
+
+    # Продолжение серии фото (в следующих фото альбома обычно нет подписи).
+    if photo and image_factcheck.has_pending_photo(update):
+        await image_factcheck.handle_photo_factcheck(update, context, photo, raw_text)
+        return
+
+    # Финансы: активные черновики (ожидание суммы, своих долей, возврата долга)
+    # принимают ответ без триггера; новые команды внутри сами проверяют триггер.
+    if not photo and await handle_group_finance(update, context, raw_text):
+        return
+
     if not re.search(trigger_pattern, raw_text.lower()):
         return
 
     user_query = re.sub(trigger_pattern, '', raw_text, flags=re.IGNORECASE).strip().lstrip(',. ')
-    
+
+    # Приоритет фото №1: триггер еды — сразу нутрициологу, без вопроса.
+    if photo and any(word in raw_text.lower() for word in NUTRITION_TRIGGERS):
+        image_factcheck.mark_food_photo(update)
+        await handle_nutrition_photo(update, context)
+        return
+
     is_factcheck = any(word in user_query.lower() for word in CHECK_WORDS)
+    if photo:
+        if is_factcheck:
+            await image_factcheck.handle_photo_factcheck(update, context, photo, raw_text)
+        # Фото с обычным чат-триггером без фактчека не обрабатываем:
+        # модель без изображения ответила бы вслепую.
+        return
+
     mode = "inspector" if is_factcheck else "chat"
-    
+
     if message.reply_to_message:
         reply_text = message.reply_to_message.text or message.reply_to_message.caption or ""
         final_prompt = f"Контекст: {reply_text}\nВопрос: {user_query}"
@@ -165,7 +240,7 @@ async def handle_group(update: Update, context: ContextTypes.DEFAULT_TYPE, voice
     if final_prompt:
         await process_llm(
             update, context, final_prompt,
-            selected_model=user_selected_model.get(update.effective_user.id),
+            selected_model=get_selected_model(update.effective_user.id),
             mode=mode,
             thread_id=message.message_thread_id,
             skip_cooldown=bool(voice_text),
@@ -280,41 +355,53 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         mime_type = getattr(media, "mime_type", None) or "audio/mpeg"
 
-    if await _is_duplicate_voice(getattr(media, "file_unique_id", str(media.file_id))):
+    file_uid = getattr(media, "file_unique_id", None) or str(media.file_id)
+    if await _is_duplicate_voice(file_uid):
         return
 
-    # Расшифровка тарифицируется отдельно: 1 кредит за каждую начатую минуту аудио.
+    # Расшифровка кэшируется по file_unique_id: повторное/пересланное аудио
+    # не скачиваем и не тарифицируем заново, пока запись не устарела.
+    result = await asyncio.to_thread(get_cached_transcription, file_uid)
+
     user_id = getattr(user, "id", None) if user else None
-    ticket = None
-    if isinstance(user_id, int):
-        duration_credits = max(1, math.ceil((duration or 0) / 60.0))
+    if result is None:
+        # Расшифровка тарифицируется отдельно: 1 кредит за каждую начатую минуту аудио.
+        ticket = None
+        if isinstance(user_id, int):
+            duration_credits = max(1, math.ceil((duration or 0) / 60.0))
+            try:
+                ticket = await usage_limits.begin(
+                    user_id, "voice", credits=duration_credits, chat_id=chat.id,
+                )
+            except usage_limits.UsageDenied as e:
+                await message.reply_text(
+                    str(e),
+                    reply_to_message_id=message.message_id,
+                    allow_sending_without_reply=True,
+                    message_thread_id=message.message_thread_id,
+                )
+                return
+
         try:
-            ticket = await usage_limits.begin(
-                user_id, "voice", credits=duration_credits, chat_id=chat.id,
-            )
-        except usage_limits.UsageDenied as e:
-            await message.reply_text(
-                str(e),
-                reply_to_message_id=message.message_id,
-                allow_sending_without_reply=True,
-                message_thread_id=message.message_thread_id,
-            )
-            return
+            async with _voice_semaphore:
+                tg_file = await context.bot.get_file(media.file_id)
+                audio_bytes = bytes(await tg_file.download_as_bytearray())
+                result = await get_transcription_service().transcribe(audio_bytes, mime_type)
+        except Exception as e:
+            logger.error("Ошибка обработки голосового: %s", e)
+            result = None
 
-    try:
-        async with _voice_semaphore:
-            tg_file = await context.bot.get_file(media.file_id)
-            audio_bytes = bytes(await tg_file.download_as_bytearray())
-            result = await get_transcription_service().transcribe(audio_bytes, mime_type)
-    except Exception as e:
-        logger.error("Ошибка обработки голосового: %s", e)
-        result = None
+        if ticket is not None:
+            if result and result.original:
+                await ticket.commit()
+            else:
+                await ticket.refund()
 
-    if ticket is not None:
         if result and result.original:
-            await ticket.commit()
-        else:
-            await ticket.refund()
+            try:
+                await asyncio.to_thread(save_cached_transcription, file_uid, result)
+            except Exception as e:
+                logger.warning("Не удалось сохранить расшифровку в кэш: %s", e)
 
     if not result or not result.original:
         await message.reply_text(
@@ -359,9 +446,13 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await handle_linkfix_callback(update, context)
         return
 
-    if data and data.startswith(("fcs:", "fch:")):
+    if data and data.startswith(("fcs:", "fch:", "fcr:", "fce:", "fca:")):
         await handle_factcheck_callback(update, context)
         return
+
+    if data and data.startswith("ifc:"):
+        if await image_factcheck.handle_image_factcheck_callback(update, context):
+            return
 
     user_id = query.from_user.id
 
@@ -371,6 +462,10 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data and data.startswith("sty:"):
         await handle_style_callback(update, context)
+        return
+
+    if data and data.startswith("tts:"):
+        await handle_tts_callback(update, context)
         return
 
     if data and data.startswith("menu:"):
@@ -396,45 +491,36 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         action = parts[1]
 
         if action == "auto_chat":
-            user_selected_model.pop(user_id, None)
-            user_selected_provider.pop(user_id, None)
-            save_setting(user_id, "selected_model", None)
-            save_setting(user_id, "selected_provider", None)
+            set_selected_model(user_id, None, None)
             await query.edit_message_text("🤖 Автовыбор для чата включен.")
             return
         if action == "auto_nutrition":
-            user_selected_nutrition_model.pop(user_id, None)
-            save_setting(user_id, "selected_nutrition_model", None)
+            set_selected_nutrition_model(user_id, None)
             await query.edit_message_text("🥗 Автовыбор для еды включен.")
             return
 
         prov_code, idx = parts[1], int(parts[2])
-        
-        model_path, provider, model_dict, name_prefix = None, None, None, ""
+
+        model_path, provider, name_prefix = None, None, ""
 
         if prov_code == 'g':
             model_path = GEMINI_MODELS[idx]
             provider = "gemini"
-            model_dict = user_selected_model
             name_prefix = "💬"
         elif prov_code == 'o':
             model_path = llm_service.current_free_or_models[idx - 100]
             provider = "openrouter"
-            model_dict = user_selected_model
             name_prefix = "💬"
         elif prov_code == 'n':
             model_path = NUTRITION_MODELS[idx - 200]
             provider = "gemini" if "gemini" in model_path else "openrouter"
-            model_dict = user_selected_nutrition_model
             name_prefix = "🥗"
 
-        if model_path and model_dict is not None:
-            model_dict[user_id] = model_path
-            setting_field = "selected_nutrition_model" if prov_code == 'n' else "selected_model"
-            save_setting(user_id, setting_field, model_path)
-            if prov_code in ['g', 'o']:
-                 user_selected_provider[user_id] = provider
-                 save_setting(user_id, "selected_provider", provider)
+        if model_path:
+            if prov_code == 'n':
+                set_selected_nutrition_model(user_id, model_path)
+            else:
+                set_selected_model(user_id, model_path, provider)
             name = get_model_short_name(model_path, provider)
             await query.edit_message_text(f"{name_prefix} Выбрана модель: <b>{html.escape(name)}</b>", parse_mode="HTML")
     

@@ -5,7 +5,7 @@ from telegram.ext import ContextTypes, ConversationHandler, MessageHandler, Call
 from telegram.error import BadRequest
 from itertools import groupby
 from operator import itemgetter
-from datetime import datetime, timedelta
+from datetime import datetime
 
 import access
 from handlers.state import authorized_users
@@ -16,7 +16,7 @@ from workouts import (
     add_workout_template, add_exercise_to_workout, get_workout_templates,
     delete_workout_template, get_exercises_for_workout, get_workout_template_by_id,
     update_workout_template_name, update_exercise, delete_exercise,
-    get_last_set_data_for_exercise, get_max_set_data_for_exercise, start_logged_workout, add_logged_set, end_logged_workout,
+    get_max_set_data_for_exercise, start_logged_workout, add_logged_set, end_logged_workout,
     get_exercise_by_id, get_all_unique_exercises, get_exercise_progression,
     get_logged_sets_for_exercise, update_logged_set, get_logged_set_by_id, get_all_logged_sets_for_workout
 )
@@ -426,7 +426,7 @@ async def start_edit_exercises_list(update: Update, context: ContextTypes.DEFAUL
         for exercise in exercises:
             keyboard.append([
                 InlineKeyboardButton(f"✏️ {exercise['name']}", callback_data=f"edit_ex_select:{exercise['exercise_id']}"),
-                InlineKeyboardButton(f"🗑️", callback_data=f"confirm_del_ex:{exercise['exercise_id']}")
+                InlineKeyboardButton("🗑️", callback_data=f"confirm_del_ex:{exercise['exercise_id']}")
             ])
     
     keyboard.append([InlineKeyboardButton("⬅️ Готово", callback_data="finish_edit_exercises")])
@@ -776,7 +776,7 @@ async def next_set_or_exercise(update: Update, context: ContextTypes.DEFAULT_TYP
     if workout_state['max_weight_for_exercise'] > 0:
         new_text += f"<i>Ваш максимум: {workout_state['max_weight_for_exercise']} кг.</i>\n"
     
-    new_text += f"\nКакой вес и количество повторений сейчас?"
+    new_text += "\nКакой вес и количество повторений сейчас?"
 
     new_reply_markup = get_set_logging_keyboard(workout_state['current_weight'], workout_state['current_reps'], logged_sets, current_exercise['planned_sets'], current_set_number)
 

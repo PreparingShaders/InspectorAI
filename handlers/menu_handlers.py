@@ -9,7 +9,13 @@ from telegram.ext import ContextTypes
 
 import access
 import config
-from handlers.state import authorized_users, user_character
+from handlers.state import (
+    authorized_users,
+    can_use_tts,
+    get_tts_voice,
+    get_user_character,
+    get_voice_replies,
+)
 
 MENU_BUTTON_TEXT = "📋 Меню"
 
@@ -34,7 +40,18 @@ def main_menu_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
             InlineKeyboardButton("🎭 Стиль общения", callback_data="menu:style"),
             InlineKeyboardButton("👤 Мой статус", callback_data="menu:status"),
         ],
+        [InlineKeyboardButton("🐞 Сообщить о проблеме", callback_data="menu:bug")],
     ]
+    # Озвучка — экспериментальная фича только для администраторов.
+    show_tts = can_use_tts(user_id)
+    if show_tts:
+        rows.insert(3, [
+            InlineKeyboardButton(
+                "🔊 Озвучка ответов: "
+                + ("вкл" if get_voice_replies(user_id) else "выкл"),
+                callback_data="menu:tts",
+            ),
+        ])
     if access.is_admin(user_id):
         rows.append([InlineKeyboardButton("🛠 Админ-панель", callback_data="menu:admin")])
     elif not access.is_pro(user_id):
@@ -44,7 +61,7 @@ def main_menu_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
     name = ""
     if account:
         name = account.first_name or (f"@{account.username}" if account.username else "")
-    style_key = config.normalize_character(user_character.get(int(user_id)))
+    style_key = get_user_character(user_id)
     style_meta = config.PROMPT_CHARACTERS[style_key]
     greeting = f"Привет, {html.escape(name)}! " if name else ""
     text = (
@@ -52,6 +69,13 @@ def main_menu_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
         f"{greeting}Выбери раздел:\n"
         f"🎭 Стиль общения: {style_meta['emoji']} {style_meta['title']}"
     )
+    if show_tts:
+        voice_line = (
+            f"🔊 Озвучка ответов: включена (голос {html.escape(get_tts_voice(user_id))})"
+            if get_voice_replies(user_id)
+            else "🔊 Озвучка ответов: выключена"
+        )
+        text += f"\n{voice_line}"
     return text, InlineKeyboardMarkup(rows)
 
 
@@ -109,6 +133,9 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
     elif action == "style":
         from handlers.style_handlers import show_style_selection
         await show_style_selection(update, context)
+    elif action == "tts":
+        from handlers.tts_handlers import show_tts_settings
+        await show_tts_settings(update, context)
     elif action == "status":
         from handlers.admin_handlers import _user_status_text
         text = _user_status_text(query.from_user.id) or access.auth_denied_text(query.from_user.id)
@@ -116,6 +143,9 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
     elif action == "pro":
         from handlers.pro_handlers import pro_request_command
         await pro_request_command(update, context)
+    elif action == "bug":
+        from handlers.bug_handlers import request_bug_report
+        await request_bug_report(update, context)
     elif action == "admin":
         if not access.is_admin(query.from_user.id):
             await _edit_or_send(update, "⛔ Только для администраторов.", back_to_menu_keyboard())

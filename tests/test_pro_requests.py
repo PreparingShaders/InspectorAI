@@ -45,8 +45,10 @@ def test_main_keyboard_has_single_menu_button_for_all_roles():
     regular = callbacks(main_menu_view(USER_ID)[1])
     assert "menu:pro" in regular and "menu:status" in regular
     assert "menu:admin" not in regular
+    assert "menu:tts" not in regular
     admin_cb = callbacks(main_menu_view(ADMIN_ID)[1])
     assert "menu:admin" in admin_cb and "menu:pro" not in admin_cb
+    assert "menu:tts" in admin_cb
 
 
 def test_pro_request_lifecycle_and_role_change_clears_it():

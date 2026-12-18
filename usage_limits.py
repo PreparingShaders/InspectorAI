@@ -179,6 +179,7 @@ class UsageTicket:
     day: str
     chat_id: int | None
     log_id: int
+    uses_inflight: bool = True
     _done: bool = False
 
     async def commit(self) -> None:
@@ -186,7 +187,8 @@ class UsageTicket:
             return
         self._done = True
         async with _lock:
-            _release_inflight(self.user_id)
+            if self.uses_inflight:
+                _release_inflight(self.user_id)
             with _db() as conn:
                 conn.execute(
                     "UPDATE usage_log SET status = 'ok' WHERE id = ?", (self.log_id,)
@@ -197,7 +199,8 @@ class UsageTicket:
             return
         self._done = True
         async with _lock:
-            _release_inflight(self.user_id)
+            if self.uses_inflight:
+                _release_inflight(self.user_id)
             with _db() as conn:
                 conn.execute(
                     "UPDATE usage_daily SET credits = MAX(0, credits - ?), "
@@ -213,8 +216,14 @@ class UsageTicket:
 
 async def begin(user_id: int, kind: str, *, credits: int | None = None,
                 chat_id: int | None = None,
-                skip_cooldown: bool = False) -> UsageTicket:
-    """Проверяет лимиты и резервирует кредиты. Бросает UsageDenied."""
+                skip_cooldown: bool = False,
+                skip_inflight: bool = False) -> UsageTicket:
+    """Проверяет лимиты и резервирует кредиты. Бросает UsageDenied.
+
+    skip_inflight — для внутренних доплат в рамках уже идущего запроса
+    (например, озвучка ответа), чтобы не упираться в лимит одновременных
+    запросов пользователя и не сбрасывать его счётчик при commit/refund.
+    """
     _ensure_tables()
     cost = int(credits if credits is not None else config.CREDIT_COSTS.get(kind, 1))
     cost = max(0, cost)
@@ -233,7 +242,7 @@ async def begin(user_id: int, kind: str, *, credits: int | None = None,
                 "🚫 Ваш доступ к боту отозван. Обратитесь к администратору."
             )
         max_inflight = max(1, int(config.MAX_INFLIGHT_PER_USER))
-        if _inflight.get(user_id, 0) >= max_inflight:
+        if not skip_inflight and _inflight.get(user_id, 0) >= max_inflight:
             raise UsageDenied("⏳ Дождитесь ответа на предыдущий запрос.")
         now = time.monotonic()
         cooldown = float(config.REQUEST_COOLDOWN_SECONDS)
@@ -283,9 +292,10 @@ async def begin(user_id: int, kind: str, *, credits: int | None = None,
                 (int(user_id), chat_id, kind, cost, now_iso),
             )
             log_id = int(cur.lastrowid)
-        _inflight[user_id] = _inflight.get(user_id, 0) + 1
+        if not skip_inflight:
+            _inflight[user_id] = _inflight.get(user_id, 0) + 1
         _last_request[user_id] = now
         return UsageTicket(
             user_id=int(user_id), kind=kind, credits=cost, day=day,
-            chat_id=chat_id, log_id=log_id,
+            chat_id=chat_id, log_id=log_id, uses_inflight=not skip_inflight,
         )

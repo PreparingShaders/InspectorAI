@@ -1,4 +1,6 @@
 import asyncio
+import time
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -157,7 +159,10 @@ async def test_process_llm_inspector_without_search_results_requires_abstention(
     final_edit = context.bot.edit_message_text.await_args.kwargs
     assert final_edit["parse_mode"] == "HTML"
     assert "Недостаточно данных" in final_edit["text"]
-    assert final_edit.get("reply_markup") is None
+    keyboard = final_edit.get("reply_markup")
+    assert keyboard is not None
+    callbacks = [btn.callback_data.split(":", 1)[0] for row in keyboard.inline_keyboard for btn in row]
+    assert callbacks == ["fcr", "fce", "fca"]
 
 
 @pytest.mark.asyncio
@@ -804,7 +809,9 @@ async def test_process_llm_inspector_plans_queries_then_judges(monkeypatch):
 
     await llm_service.process_llm(update, context, "Контекст: ЦБ сохранил ставку\nВопрос: чекай", mode="inspector")
 
-    search_mock.assert_awaited_once_with(["ЦБ ставка 15 декабря", "ЦБ решение по ставке"])
+    search_mock.assert_awaited_once()
+    assert search_mock.await_args.args[0] == ["ЦБ ставка 15 декабря", "ЦБ решение по ставке"]
+    assert callable(search_mock.await_args.kwargs.get("progress"))
     assert len(provider.calls) == 2
     assert "аналитик-фактчекер" in provider.calls[0][1]
     assert "фактчекер-исследователь" in provider.calls[1][1]
@@ -1012,6 +1019,130 @@ def test_search_factcheck_tools_parses_reviews(monkeypatch):
     assert results[0]["source"] == "Provereno.Media"
     assert "Ложь" in results[0]["body"]
     assert results[0]["published_dt"] == datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
+
+
+# ─── Кнопки после вердикта, контекст и прогресс поиска ─────
+
+def test_factcheck_without_evidence_still_has_action_buttons():
+    factcheck._fc_store.clear()
+    result = factcheck.ValidatedFactCheck(
+        verdict="insufficient", confidence=0, summary="Нет данных", evidence=[],
+    )
+    _, keyboard = factcheck.build_factcheck_message(
+        result, "<b>Gemini: test</b>", chat_id=42, author_id=7, query="утверждение",
+    )
+    rows = [
+        [btn.callback_data.split(":", 1)[0] for btn in row]
+        for row in keyboard.inline_keyboard
+    ]
+    assert rows == [["fcr", "fce"], ["fca"]]
+
+
+@pytest.mark.asyncio
+async def test_factcheck_callbacks_explain_retry_and_add_context(monkeypatch):
+    factcheck._fc_store.clear()
+    factcheck.pop_pending_context(42, 7)
+    result = _validated()
+    _, keyboard = factcheck.build_factcheck_message(
+        result, "<b>Gemini: test</b>", chat_id=42, author_id=7,
+        query="ЦБ сохранил ставку",
+    )
+    token = keyboard.inline_keyboard[0][0].callback_data.split(":", 1)[1]
+
+    process_mock = AsyncMock(return_value="ok")
+    monkeypatch.setattr(llm_service, "process_llm", process_mock)
+
+    query = MagicMock()
+    query.message.chat.id = 42
+    query.message.reply_text = AsyncMock()
+    query.from_user.id = 7
+    query.answer = AsyncMock()
+    update = MagicMock()
+    update.callback_query = query
+
+    query.data = f"fce:{token}"
+    assert await factcheck.handle_factcheck_callback(update, MagicMock()) is True
+    process_mock.assert_awaited_once()
+    assert process_mock.await_args.kwargs["mode"] == "chat"
+    assert process_mock.await_args.kwargs["skip_cooldown"] is True
+    assert "простыми словами" in process_mock.await_args.args[2]
+
+    process_mock.reset_mock()
+    query.data = f"fcr:{token}"
+    assert await factcheck.handle_factcheck_callback(update, MagicMock()) is True
+    process_mock.assert_awaited_once()
+    assert process_mock.await_args.kwargs["mode"] == "inspector"
+    assert process_mock.await_args.kwargs["skip_cooldown"] is True
+    assert process_mock.await_args.args[2] == "ЦБ сохранил ставку"
+
+    query.data = f"fca:{token}"
+    assert await factcheck.handle_factcheck_callback(update, MagicMock()) is True
+    assert factcheck.pop_pending_context(42, 7) == "ЦБ сохранил ставку"
+    assert query.message.reply_text.await_count >= 1
+
+
+@pytest.mark.asyncio
+async def test_run_with_timeout_returns_none_for_slow_coroutine():
+    async def slow():
+        await asyncio.sleep(0.2)
+        return "late"
+
+    started = time.monotonic()
+    assert await web_utils._run_with_timeout(slow(), 0.01, "тест") is None
+    assert time.monotonic() - started < 0.15
+
+
+@pytest.mark.asyncio
+async def test_get_web_evidence_reports_progress(monkeypatch):
+    events: list[str] = []
+
+    async def progress(text: str):
+        events.append(text)
+
+    monkeypatch.setattr(web_utils, "_search_ddgs_sync", lambda *a, **k: [{
+        "title": "Новость", "body": "Сниппет", "href": "https://ria.ru/news/1",
+    }])
+    monkeypatch.setattr(web_utils, "_search_news_sync", lambda *a, **k: [])
+    _stub_extra_evidence_sources(monkeypatch)
+
+    bundle = await web_utils.get_web_evidence(
+        "цены выросли", fetch_pages=False, progress=progress,
+    )
+    assert bundle is not None
+    assert any("СМИ" in event for event in events)
+
+
+@pytest.mark.asyncio
+async def test_private_message_uses_pending_factcheck_context(monkeypatch):
+    from handlers import common_handlers
+
+    access.ensure_user(701)
+    factcheck.set_pending_context(70, 701, "ЦБ сохранил ставку")
+    process_mock = AsyncMock()
+    monkeypatch.setattr(common_handlers, "process_llm", process_mock)
+
+    message = SimpleNamespace(
+        text="Уточнение: речь о заседании 15 декабря",
+        caption=None,
+        photo=None,
+        forward_origin=None,
+        reply_to_message=None,
+        message_thread_id=None,
+        reply_text=AsyncMock(),
+    )
+    update = SimpleNamespace(
+        effective_user=SimpleNamespace(id=701),
+        effective_chat=SimpleNamespace(id=70),
+        message=message,
+        effective_message=message,
+    )
+    await common_handlers.handle_private(update, SimpleNamespace())
+    process_mock.assert_awaited_once()
+    args, kwargs = process_mock.await_args
+    assert kwargs["mode"] == "inspector"
+    assert kwargs["skip_cooldown"] is True
+    assert "ЦБ сохранил ставку" in args[2]
+    assert "15 декабря" in args[2]
 
 
 @pytest.mark.asyncio

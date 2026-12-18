@@ -65,6 +65,118 @@ WHISPER_MODEL = os.getenv("WHISPER_MODEL", "medium")
 MAX_VOICE_DURATION = int(os.getenv("MAX_VOICE_DURATION", "300"))  # 5 минут
 MAX_AUDIO_BYTES = int(os.getenv("MAX_AUDIO_BYTES", str(15 * 1024 * 1024)))
 MAX_CONCURRENT_TRANSCRIPTIONS = int(os.getenv("MAX_CONCURRENT_TRANSCRIPTIONS", "3"))
+TRANSCRIPTION_CACHE_TTL_SECONDS = int(os.getenv("TRANSCRIPTION_CACHE_TTL_SECONDS", str(7 * 24 * 3600)))
+# Сколько секунд ждать остальные фото перед запуском фактчека/вопросом «какое фото?».
+PHOTO_FACTCHECK_BATCH_DELAY = float(os.getenv("PHOTO_FACTCHECK_BATCH_DELAY", "1.5"))
+
+# ─── Озвучка ответов (TTS) ────────────────────────────────
+# Основной движок — edge-tts (бесплатные нейроголоса Microsoft, без ключа),
+# запасные — локальный SAPI Windows (полностью офлайн) и gTTS (Google Translate
+# TTS, без ключа). Gemini TTS можно включить опционально через
+# TTS_PROVIDER=gemini (на бесплатном ключе всего ~10 запросов в день на модель,
+# поэтому по умолчанию он не используется).
+TTS_PROVIDER = (os.getenv("TTS_PROVIDER", "edge") or "edge").strip().lower()
+TTS_FALLBACK_PROVIDERS = [
+    p.strip().lower()
+    for p in os.getenv("TTS_FALLBACK_PROVIDERS", "sapi,gtts").split(",")
+    if p.strip()
+]
+# Озвучка — экспериментальная фича только для администраторов (1); обычным
+# пользователям недоступна и не создаёт фоновых задач. 0 — разрешить всем.
+TTS_ADMIN_ONLY = os.getenv("TTS_ADMIN_ONLY", "1").strip().lower() in ("1", "true", "yes", "on")
+TTS_TIMEOUT_SECONDS = float(os.getenv("TTS_TIMEOUT_SECONDS", "20"))
+# Сколько максимум ждать один TTS-движок (edge/gtts/gemini) и отправку голосового.
+TTS_PROVIDER_TIMEOUT_SECONDS = float(os.getenv("TTS_PROVIDER_TIMEOUT_SECONDS", "12"))
+TTS_SEND_TIMEOUT_SECONDS = float(os.getenv("TTS_SEND_TIMEOUT_SECONDS", "20"))
+TTS_MAX_CHARS = int(os.getenv("TTS_MAX_CHARS", "2000"))
+TTS_CACHE_TTL_SECONDS = int(os.getenv("TTS_CACHE_TTL_SECONDS", str(7 * 24 * 3600)))
+
+# Настройки Gemini TTS (используются только если TTS_PROVIDER=gemini).
+TTS_MODEL = os.getenv("TTS_MODEL", "gemini-3.8-flash-lite-tts")
+TTS_FALLBACK_MODELS = [
+    m.strip()
+    for m in os.getenv(
+        "TTS_FALLBACK_MODELS",
+        "gemini-3.8-flash-tts,gemini-3.1-flash-tts-preview,gemini-2.5-flash-preview-tts",
+    ).split(",")
+    if m.strip()
+]
+
+EDGE_TTS_VOICES = {
+    "Svetlana": "женский, нейроголос Microsoft",
+    "Dmitry": "мужской, нейроголос Microsoft",
+}
+GTTS_VOICES = {
+    "Google": "женский, стандартный голос Google Translate",
+}
+SAPI_VOICES = {
+    "Irina": "женский, локальный голос Windows (работает офлайн)",
+}
+# Имя голоса SAPI в системе (Windows: System.Speech).
+SAPI_VOICE_NAMES = {
+    "Irina": os.getenv("SAPI_VOICE", "Microsoft Irina Desktop"),
+}
+GEMINI_TTS_VOICES = {
+    "Kore": "уверенный",
+    "Puck": "бодрый",
+    "Zephyr": "яркий",
+    "Charon": "информативный",
+    "Fenrir": "азартный",
+    "Leda": "юный",
+    "Orus": "твёрдый",
+    "Aoede": "лёгкий",
+    "Callirrhoe": "непринуждённый",
+    "Autonoe": "светлый",
+    "Enceladus": "придыхающий",
+    "Iapetus": "чёткий",
+    "Umbriel": "спокойный",
+    "Algieba": "плавный",
+    "Despina": "гладкий",
+    "Erinome": "ясный",
+    "Algenib": "хрипловатый",
+    "Rasalgethi": "информативный",
+    "Laomedeia": "задорный",
+    "Achernar": "мягкий",
+    "Alnilam": "твёрдый",
+    "Schedar": "ровный",
+    "Gacrux": "зрелый",
+    "Pulcherrima": "выразительный",
+    "Achird": "дружелюбный",
+    "Zubenelgenubi": "неформальный",
+    "Vindemiatrix": "нежный",
+    "Sadachbia": "живой",
+    "Sadaltager": "знающий",
+    "Sulafat": "тёплый",
+}
+
+
+def get_tts_voices(provider: str | None = None) -> dict[str, str]:
+    """Голоса для указанного (или активного) TTS-провайдера."""
+    prov = (provider or TTS_PROVIDER or "edge").strip().lower()
+    if prov == "gemini":
+        return GEMINI_TTS_VOICES
+    if prov == "gtts":
+        return GTTS_VOICES
+    if prov == "sapi":
+        return SAPI_VOICES
+    return EDGE_TTS_VOICES
+
+
+# Совместимость: голоса активного провайдера по умолчанию.
+TTS_VOICES = get_tts_voices()
+
+
+def normalize_tts_voice(name: str | None, provider: str | None = None) -> str:
+    """Возвращает валидное имя голоса для провайдера; неизвестное — первый по умолчанию."""
+    voices = get_tts_voices(provider)
+    raw = (name or "").strip().lower()
+    for voice in voices:
+        if voice.lower() == raw:
+            return voice
+    return next(iter(voices))
+
+
+TTS_VOICE = normalize_tts_voice(os.getenv("TTS_VOICE", "Svetlana"))
 
 # ─── Промпты ─────────────────────────────────────────────
 
@@ -275,6 +387,7 @@ CREDIT_COSTS = {
     "full_analysis": 5,
     "trainer": 1,
     "voice": 1,  # за каждую начатую минуту аудио
+    "tts": 2,  # озвучка одного ответа (если включена у пользователя)
 }
 # Дневной лимит кредитов на обычного пользователя (0 — без лимита).
 # Роли PRO и admin не ограничиваются личным лимитом и общим предохранителем.

@@ -9,7 +9,7 @@ import secrets
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit, urlunsplit
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions
@@ -646,6 +646,10 @@ def validate_factcheck_reply(
 
 _fc_store: OrderedDict[str, dict] = OrderedDict()
 
+# Ожидание уточнения после кнопки «Добавить контекст»: (chat_id, user_id) -> запись.
+_PENDING_TTL = 600.0
+_pending_context: dict[tuple[int, int], dict] = {}
+
 
 def _prune_store(now: float | None = None) -> None:
     now = now or time.time()
@@ -654,6 +658,27 @@ def _prune_store(now: float | None = None) -> None:
         _fc_store.pop(tok, None)
     while len(_fc_store) > _FC_MAX_ENTRIES:
         _fc_store.popitem(last=False)
+
+
+def set_pending_context(chat_id: int, user_id: int, query: str) -> None:
+    now = time.time()
+    for key in [k for k, v in _pending_context.items() if now - v["created_at"] > _PENDING_TTL]:
+        _pending_context.pop(key, None)
+    _pending_context[(int(chat_id), int(user_id))] = {
+        "query": query or "",
+        "created_at": now,
+    }
+
+
+def pop_pending_context(chat_id: int, user_id: int) -> str | None:
+    """Возвращает исходный запрос, если пользователь ждал ввода уточнения."""
+    key = (int(chat_id), int(user_id))
+    entry = _pending_context.pop(key, None)
+    if not entry:
+        return None
+    if time.time() - entry["created_at"] > _PENDING_TTL:
+        return None
+    return entry.get("query") or ""
 
 
 def _safe_url_for_html(url: str) -> str:
@@ -810,16 +835,29 @@ def render_sources_html(result: ValidatedFactCheck, model_header: str) -> str:
     return f"{header}\n\n{sources_heading}\n\n" + "\n\n".join(blocks)
 
 
+def _factcheck_keyboard(
+    token: str, *, sources_visible: bool = False, has_evidence: bool = True,
+) -> InlineKeyboardMarkup:
+    rows = []
+    if has_evidence:
+        if sources_visible:
+            rows.append([InlineKeyboardButton("🔼 Скрыть источники", callback_data=f"fch:{token}")])
+        else:
+            rows.append([InlineKeyboardButton("📚 Показать источники", callback_data=f"fcs:{token}")])
+    rows.append([
+        InlineKeyboardButton("🔄 Перепроверить", callback_data=f"fcr:{token}"),
+        InlineKeyboardButton("❓ Объясни проще", callback_data=f"fce:{token}"),
+    ])
+    rows.append([InlineKeyboardButton("➕ Добавить контекст", callback_data=f"fca:{token}")])
+    return InlineKeyboardMarkup(rows)
+
+
 def _show_keyboard(token: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton("📚 Показать источники", callback_data=f"fcs:{token}")
-    ]])
+    return _factcheck_keyboard(token)
 
 
 def _hide_keyboard(token: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton("🔼 Скрыть источники", callback_data=f"fch:{token}")
-    ]])
+    return _factcheck_keyboard(token, sources_visible=True)
 
 
 def build_factcheck_message(
@@ -828,13 +866,12 @@ def build_factcheck_message(
     *,
     chat_id: int,
     author_id: int | None = None,
-) -> tuple[str, InlineKeyboardMarkup | None]:
-    """Возвращает HTML основного сообщения и клавиатуру с кнопкой источников."""
+    query: str | None = None,
+    thread_id: int | None = None,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Возвращает HTML основного сообщения и клавиатуру действий."""
     main_html = render_main_html(result, model_header)
-    if not result.evidence:
-        return main_html, None
-
-    sources_html = render_sources_html(result, model_header)
+    sources_html = render_sources_html(result, model_header) if result.evidence else main_html
     now = time.time()
     _prune_store(now)
     token = secrets.token_urlsafe(8)
@@ -844,22 +881,57 @@ def build_factcheck_message(
         "main_html": main_html,
         "sources_html": sources_html,
         "evidence": result.evidence,
+        "result": result,
+        "query": query or "",
+        "thread_id": thread_id,
         "created_at": now,
     }
-    return main_html, _show_keyboard(token)
+    return main_html, _factcheck_keyboard(token, has_evidence=bool(result.evidence))
+
+
+def factcheck_speech_text(result: ValidatedFactCheck) -> str:
+    """Текст вердикта для озвучки (не JSON и не HTML)."""
+    label = VERDICT_LABELS.get(result.verdict, VERDICT_LABELS["insufficient"])
+    parts = [f"Вердикт: {label}."]
+    if result.summary:
+        parts.append(result.summary)
+    if result.analysis:
+        parts.append(result.analysis)
+    return "\n".join(parts)
+
+
+def _explain_prompt(entry: dict) -> str:
+    result = entry.get("result")
+    parts = [f"Исходное утверждение: {entry.get('query') or '—'}"]
+    if result is not None:
+        parts.append(f"Вердикт: {VERDICT_LABELS.get(result.verdict, result.verdict)}")
+        if result.summary:
+            parts.append(f"Кратко: {result.summary[:1200]}")
+        if result.analysis:
+            parts.append(f"Разбор: {result.analysis[:2500]}")
+        if result.claims:
+            claims = "; ".join(
+                f"{c.get('claim', '')} — {c.get('comment', '')}"
+                for c in result.claims[:5] if isinstance(c, dict)
+            )
+            if claims:
+                parts.append(f"Утверждения: {claims[:1500]}")
+    return (
+        "Объясни этот результат фактчека максимально простыми словами, как для человека, "
+        "который не понял формулировку. Без канцелярита, коротко (до 1500 символов): "
+        "что проверяли, что выяснилось, насколько можно верить и что стоит уточнить.\n\n"
+        + "\n".join(parts)
+    )
 
 
 async def handle_factcheck_callback(update, context) -> bool:
-    """Кнопки «Показать/Скрыть источники»."""
+    """Кнопки фактчека: источники, перепроверить, объяснить проще, добавить контекст."""
     query = getattr(update, "callback_query", None)
     if not query:
         return False
     data = query.data or ""
-    if data.startswith("fcs:"):
-        expand = True
-    elif data.startswith("fch:"):
-        expand = False
-    else:
+    prefix = data.split(":", 1)[0]
+    if prefix not in ("fcs", "fch", "fcr", "fce", "fca"):
         return False
 
     token = data.split(":", 1)[1]
@@ -882,27 +954,86 @@ async def handle_factcheck_callback(update, context) -> bool:
             pass
         return True
 
-    try:
-        if expand:
-            await query.edit_message_text(
-                text=entry["sources_html"],
-                parse_mode="HTML",
-                reply_markup=_hide_keyboard(token),
-                link_preview_options=LinkPreviewOptions(is_disabled=True),
-            )
-            await query.answer("Источники показаны")
-        else:
-            await query.edit_message_text(
-                text=entry["main_html"],
-                parse_mode="HTML",
-                reply_markup=_show_keyboard(token),
-                link_preview_options=LinkPreviewOptions(is_disabled=True),
-            )
-            await query.answer()
-    except BadRequest as e:
-        logger.warning("Не удалось переключить источники фактчека: %s", e)
+    has_evidence = bool(entry.get("evidence"))
+    if prefix in ("fcs", "fch"):
+        expand = prefix == "fcs"
         try:
-            await query.answer("Не удалось открыть источники.")
+            if expand:
+                await query.edit_message_text(
+                    text=entry["sources_html"],
+                    parse_mode="HTML",
+                    reply_markup=_factcheck_keyboard(
+                        token, sources_visible=True, has_evidence=has_evidence,
+                    ),
+                    link_preview_options=LinkPreviewOptions(is_disabled=True),
+                )
+                await query.answer("Источники показаны")
+            else:
+                await query.edit_message_text(
+                    text=entry["main_html"],
+                    parse_mode="HTML",
+                    reply_markup=_factcheck_keyboard(
+                        token, sources_visible=False, has_evidence=has_evidence,
+                    ),
+                    link_preview_options=LinkPreviewOptions(is_disabled=True),
+                )
+                await query.answer()
+        except BadRequest as e:
+            logger.warning("Не удалось переключить источники фактчека: %s", e)
+            try:
+                await query.answer("Не удалось открыть источники.")
+            except Exception:
+                pass
+        return True
+
+    if prefix == "fca":
+        user_id = getattr(getattr(query, "from_user", None), "id", None)
+        if message is not None and isinstance(user_id, int):
+            set_pending_context(entry["chat_id"], user_id, entry.get("query") or "")
+            try:
+                await query.answer("Напишите уточнение следующим сообщением", show_alert=True)
+            except Exception:
+                pass
+            try:
+                await message.reply_text(
+                    "✍️ Отправьте уточнение или дополнительный контекст одним сообщением — "
+                    "я перепроверю утверждение с его учётом (в течение 10 минут).",
+                    message_thread_id=entry.get("thread_id"),
+                )
+            except Exception as e:
+                logger.warning("Не удалось попросить контекст для фактчека: %s", e)
+        return True
+
+    # fcr — перепроверить, fce — объяснить проще.
+    from llm_service import process_llm
+
+    if prefix == "fcr":
+        original = entry.get("query") or ""
+        if not original:
+            try:
+                await query.answer("Нет исходного запроса для перепроверки.", show_alert=True)
+            except Exception:
+                pass
+            return True
+        try:
+            await query.answer("🔄 Перепроверяю по свежим источникам…")
         except Exception:
             pass
+        await process_llm(
+            update, context, original, mode="inspector",
+            thread_id=entry.get("thread_id"),
+            skip_cooldown=True,
+        )
+        return True
+
+    # fce
+    try:
+        await query.answer("❓ Объясняю проще…")
+    except Exception:
+        pass
+    await process_llm(
+        update, context, _explain_prompt(entry), mode="chat",
+        thread_id=entry.get("thread_id"),
+        skip_cooldown=True,
+    )
     return True

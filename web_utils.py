@@ -16,6 +16,7 @@ import re
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
+from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -64,6 +65,8 @@ _MEDIA_FEED_MAX_AGE = timedelta(days=14)
 _MEDIA_FEED_MAX_RESULTS = 5
 _GDELT_TIMEOUT = 8
 _GDELT_COOLDOWN = 30.0
+_SEARCH_TIMEOUT = 20.0
+_PAGES_TIMEOUT = 12.0
 _MEDIA_FEED_CACHE: dict[str, tuple[float, list[dict]]] = {}
 _GDELT_COOLDOWN_UNTIL = 0.0
 
@@ -959,6 +962,15 @@ def _select_relevant_excerpt(text: str, query: str, max_chars: int = _EXCERPT_MA
     return excerpt[:max_chars]
 
 
+async def _run_with_timeout(awaitable, timeout: float, label: str):
+    """Ждёт корутину не дольше timeout; при таймауте логирует и возвращает None."""
+    try:
+        return await asyncio.wait_for(awaitable, timeout=timeout)
+    except asyncio.TimeoutError:
+        logger.warning("Таймаут %.1f с: %s", timeout, label)
+        return None
+
+
 async def _enrich_results_with_pages(
     results: list[dict], max_pages: int = _PAGE_MAX_FETCHES, query: str = "",
 ) -> None:
@@ -966,7 +978,14 @@ async def _enrich_results_with_pages(
     if not indexes:
         return
     metas = await asyncio.gather(
-        *(asyncio.to_thread(_fetch_article_sync, results[i]["href"]) for i in indexes),
+        *(
+            _run_with_timeout(
+                asyncio.to_thread(_fetch_article_sync, results[i]["href"]),
+                _PAGES_TIMEOUT,
+                f"чтение статьи {results[i]['href']}",
+            )
+            for i in indexes
+        ),
         return_exceptions=True,
     )
     for i, meta in zip(indexes, metas):
@@ -1062,12 +1081,23 @@ async def get_web_evidence(
     period: str = "w",
     *,
     fetch_pages: bool = True,
+    progress: Callable[[str], Awaitable[None]] | None = None,
+    timeout: float = _SEARCH_TIMEOUT,
 ) -> EvidenceBundle | None:
+    async def _notify(text: str) -> None:
+        if progress is None:
+            return
+        try:
+            await progress(text)
+        except Exception as e:
+            logger.debug("Не удалось обновить прогресс фактчека: %s", e)
+
     try:
         queries = _normalize_queries(query)
         if not queries:
             return None
 
+        await _notify("🌐 Ищу информацию в СМИ и новостях...")
         specs: list[tuple[str, object]] = []
         for idx, clean_q in enumerate(queries):
             if idx == 0:
@@ -1101,7 +1131,8 @@ async def get_web_evidence(
         ))
 
         outcomes = await asyncio.gather(
-            *(coro for _, coro in specs), return_exceptions=True,
+            *(_run_with_timeout(coro, timeout, f"поиск ({kind})") for kind, coro in specs),
+            return_exceptions=True,
         )
         ddgs_res: list[dict] = []
         news_res: list[dict] = []
@@ -1122,6 +1153,7 @@ async def get_web_evidence(
             return None
 
         if fetch_pages:
+            await _notify("📄 Читаю найденные статьи...")
             await _enrich_results_with_pages(results, query=" ".join(queries))
 
         for idx, item in enumerate(results, start=1):
