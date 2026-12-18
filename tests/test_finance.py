@@ -96,6 +96,27 @@ def test_chats_are_isolated():
     assert finance.get_balances(2) == {}
 
 
+def test_loan_without_split():
+    chat = 100
+    finance.register_user(chat, "1", "A")
+    finance.register_user(chat, "2", "B")
+    result = finance.apply_loan(chat, "1", "2", 10)
+    assert result["mode"] == "loan"
+    assert result["shares"] == {"1": 0, "2": 1000}
+    assert finance.get_balances(chat) == {"2": {"1": 1000}}
+
+    history = finance.get_history(chat)
+    assert "дал в долг" in history
+    assert "10 ₽" in history
+
+    ok, _ = finance.undo_last(chat, "1")
+    assert ok
+    assert finance.get_balances(chat) == {}
+
+    with pytest.raises(ValueError):
+        finance.apply_loan(chat, "1", "1", 5)
+
+
 def test_idempotency_key_prevents_double_charge():
     chat = 1
     finance.register_user(chat, "1", "A")

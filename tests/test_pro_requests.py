@@ -29,19 +29,24 @@ def _context():
     return SimpleNamespace(bot=bot), bot
 
 
-def test_main_keyboard_pro_button_visibility():
+def test_main_keyboard_has_single_menu_button_for_all_roles():
     from handlers.base import get_main_keyboard
+    from handlers.menu_handlers import main_menu_view
 
     def labels(kb):
         return [btn.text for row in kb.keyboard for btn in row]
 
-    regular = labels(get_main_keyboard(is_admin=False, is_pro=False))
-    assert "⭐ Запросить PRO" in regular and "👤 Мой статус" in regular
-    pro = labels(get_main_keyboard(is_admin=False, is_pro=True))
-    assert "⭐ Запросить PRO" not in pro and "👤 Мой статус" in pro
-    admin_labels = labels(get_main_keyboard(is_admin=True, is_pro=False))
-    assert "🛠 Админ-панель" in admin_labels and "👤 Мой статус" in admin_labels
-    assert "⭐ Запросить PRO" not in admin_labels
+    for is_admin, is_pro in ((False, False), (False, True), (True, False)):
+        assert labels(get_main_keyboard(is_admin=is_admin, is_pro=is_pro)) == ["📋 Меню"]
+
+    def callbacks(kb):
+        return [btn.callback_data for row in kb.inline_keyboard for btn in row]
+
+    regular = callbacks(main_menu_view(USER_ID)[1])
+    assert "menu:pro" in regular and "menu:status" in regular
+    assert "menu:admin" not in regular
+    admin_cb = callbacks(main_menu_view(ADMIN_ID)[1])
+    assert "menu:admin" in admin_cb and "menu:pro" not in admin_cb
 
 
 def test_pro_request_lifecycle_and_role_change_clears_it():

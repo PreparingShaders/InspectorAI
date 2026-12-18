@@ -12,33 +12,27 @@ from utils import to_html, get_model_short_name
 
 
 def get_main_keyboard(is_admin: bool = False, is_pro: bool = False) -> ReplyKeyboardMarkup:
-    keyboard = [
-        [KeyboardButton("🥗 Нутрициолог"), KeyboardButton("🏋️ Тренировки")],
-        [KeyboardButton("📊 Полный анализ"), KeyboardButton("🤖 Сменить модель")]
-    ]
-    if is_admin:
-        keyboard.append([KeyboardButton("🛠 Админ-панель")])
-        keyboard.append([KeyboardButton("👤 Мой статус")])
-    elif is_pro:
-        keyboard.append([KeyboardButton("👤 Мой статус")])
-    else:
-        keyboard.append([
-            KeyboardButton("👤 Мой статус"),
-            KeyboardButton("⭐ Запросить PRO"),
-        ])
-    return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
+    """Одна кнопка внизу: всё остальное — в инлайн-меню внутри чата."""
+    return ReplyKeyboardMarkup(
+        [[KeyboardButton("📋 Меню")]],
+        resize_keyboard=True,
+    )
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     if user_id in authorized_users:
         await update.effective_message.reply_text(
-            "Клавиатура на месте! Чем займемся?",
+            "📋 <b>Меню под рукой</b> — кнопка внизу экрана. Нажми её в любой момент, "
+            "чтобы открыть меню заново.",
             reply_markup=get_main_keyboard(
                 is_admin=access.is_admin(user_id),
                 is_pro=access.is_pro(user_id),
-            )
+            ),
+            parse_mode="HTML",
         )
+        from handlers.menu_handlers import show_main_menu
+        await show_main_menu(update, context)
     else:
         await update.effective_message.reply_text(access.auth_denied_text(user_id))
 

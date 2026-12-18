@@ -9,8 +9,11 @@ from telegram.ext import ContextTypes
 from finance import (
     register_user,
     apply_expense,
+    apply_loan,
     get_detailed_report,
+    get_balances,
     get_all_users_except,
+    get_user_names,
     settle_debt,
     get_debts_for_user,
     get_history,
@@ -26,7 +29,11 @@ from finance import (
 )
 from config import TRIGGERS, FINANCE_WORDS
 
-CANCEL_WORDS = ("отмена", "отменить", "cancel")
+CANCEL_WORDS = ("отмена", "отменить", "отмени", "cancel")
+UNDO_WORDS = (
+    "отмени последнее", "отменить последнее", "отмени последнюю",
+    "отмена операции", "откат", "undo",
+)
 
 
 def _kopecks_to_rubles(kopecks: int) -> Decimal:
@@ -64,15 +71,33 @@ async def send_participant_selector(update: Update, context: ContextTypes.DEFAUL
             continue
 
     amount_text = format_rubles(amount_kopecks)
+    is_loan = draft["kind"] == "select_loan"
     if not keyboard:
-        text = f"💰 <b>Сумма: {amount_text} р.</b>\n\n❌ В базе нет других участников этой группы."
+        if is_loan:
+            text = (f"💰 <b>Сумма: {amount_text} ₽</b>\n\n"
+                    "❌ В базе нет других участников этой группы.")
+        else:
+            text = f"💰 <b>Сумма: {amount_text} ₽</b>\n\n❌ В базе нет других участников этой группы."
         keyboard.append([InlineKeyboardButton("❌ ОТМЕНА", callback_data=f"f_cancel:{token}")])
-    else:
-        text = f"💰 <b>Сумма: {amount_text} р.</b>\n\nВыбери тех, кто скидывается:"
+    elif is_loan:
+        text = (f"💰 <b>Сумма: {amount_text} ₽</b>\n\n"
+                "💸 <b>В долг без деления</b>\n"
+                "Выбери одного человека — он будет должен всю сумму:")
         keyboard.append([
-            InlineKeyboardButton("🚀 РАССЧИТАТЬ", callback_data=f"f_confirm:{token}"),
+            InlineKeyboardButton("🚀 ЗАПИСАТЬ ДОЛГ", callback_data=f"f_confirm:{token}"),
+        ])
+        keyboard.append([
+            InlineKeyboardButton("⚖️ Поделить поровну", callback_data=f"f_mode:{token}:split"),
             InlineKeyboardButton("❌ ОТМЕНА", callback_data=f"f_cancel:{token}"),
         ])
+    else:
+        text = (f"💰 <b>Сумма: {amount_text} ₽</b>\n\n"
+                "Выбери тех, кто скидывается (сумма делится поровну с тобой):")
+        keyboard.append([
+            InlineKeyboardButton("🚀 РАССЧИТАТЬ", callback_data=f"f_confirm:{token}"),
+            InlineKeyboardButton("💸 В долг", callback_data=f"f_mode:{token}:loan"),
+        ])
+        keyboard.append([InlineKeyboardButton("❌ ОТМЕНА", callback_data=f"f_cancel:{token}")])
 
     reply_markup = InlineKeyboardMarkup(keyboard)
     try:
@@ -101,7 +126,7 @@ async def handle_group_finance(update: Update, context: ContextTypes.DEFAULT_TYP
     draft = get_active_draft(chat_id, user_id)
 
     # ─── Ожидание суммы / возврата ───────────────────────────
-    if draft and draft["kind"] in ('await_amount', 'await_payback'):
+    if draft and draft["kind"] in ('await_amount', 'await_loan_amount', 'await_payback'):
         if text_lower.strip() in CANCEL_WORDS:
             delete_draft(draft["token"])
             await message.reply_text("❌ Отменено.")
@@ -110,6 +135,9 @@ async def handle_group_finance(update: Update, context: ContextTypes.DEFAULT_TYP
         if amount_kop is not None:
             if draft["kind"] == 'await_amount':
                 update_draft(draft["token"], kind='select_participants', amount_kopecks=amount_kop, participants=[])
+                await send_participant_selector(update, context, draft["token"], chat_id, user_id, amount_kop)
+            elif draft["kind"] == 'await_loan_amount':
+                update_draft(draft["token"], kind='select_loan', amount_kopecks=amount_kop, participants=[])
                 await send_participant_selector(update, context, draft["token"], chat_id, user_id, amount_kop)
             else:
                 creditor_id = draft["creditor_id"]
@@ -140,9 +168,18 @@ async def handle_group_finance(update: Update, context: ContextTypes.DEFAULT_TYP
         await message.reply_text(get_history(chat_id), parse_mode="HTML")
         return True
 
-    if any(w in query_lower for w in ["отмени последнее", "отмена операции", "откат"]):
+    if any(w in query_lower for w in UNDO_WORDS) or query_lower.strip() in ("отмени", "отменить"):
         ok, msg = undo_last(chat_id, user_id)
         await message.reply_text(msg, parse_mode="HTML")
+        return True
+
+    if "в долг" in query_lower:
+        create_draft(chat_id, user_id, 'await_loan_amount')
+        await message.reply_text(
+            "💸 <b>Новый долг.</b> Введи сумму, которую даёшь в долг:\n"
+            "(потом выберешь должника; или напиши 'отмена')",
+            parse_mode="HTML",
+        )
         return True
 
     if any(word in query_lower for word in FINANCE_WORDS):
@@ -206,11 +243,32 @@ async def handle_finance_callback(update: Update, context: ContextTypes.DEFAULT_
             await _safe_answer(query, "Эта кнопка устарела или принадлежит другому пользователю.", show_alert=True)
             return True
         participants = list(draft["participants"])
-        if uid in participants:
+        if draft["kind"] == "select_loan":
+            participants = [] if uid in participants else [uid]
+        elif uid in participants:
             participants.remove(uid)
         else:
             participants.append(uid)
         update_draft(token, participants=participants)
+        await send_participant_selector(update, context, token, chat_id, user_id, draft["amount_kopecks"])
+        return True
+
+    if data.startswith("f_mode:"):
+        parts = data.split(":")
+        if len(parts) != 3:
+            return True
+        token, mode = parts[1], parts[2]
+        draft = get_draft(token)
+        if not draft or draft["chat_id"] != str(chat_id) or draft["owner_id"] != str(user_id):
+            await _safe_answer(query, "Эта кнопка устарела или принадлежит другому пользователю.", show_alert=True)
+            return True
+        if draft["kind"] not in ("select_participants", "select_loan"):
+            return True
+        kind = "select_loan" if mode == "loan" else "select_participants"
+        participants = list(draft["participants"])
+        if kind == "select_loan" and len(participants) > 1:
+            participants = []
+        update_draft(token, kind=kind, participants=participants)
         await send_participant_selector(update, context, token, chat_id, user_id, draft["amount_kopecks"])
         return True
 
@@ -238,6 +296,9 @@ async def handle_finance_callback(update: Update, context: ContextTypes.DEFAULT_
         if not pending or pending["chat_id"] != str(chat_id) or pending["owner_id"] != str(user_id):
             await _safe_answer(query, "Расчёт уже устарел или был подтверждён.", show_alert=True)
             return True
+        if pending["kind"] == "select_loan" and len(pending["participants"]) != 1:
+            await _safe_answer(query, "В режиме долга выбери ровно одного человека!", show_alert=True)
+            return True
         if not pending["participants"]:
             await _safe_answer(query, "Выбери хотя бы одного!", show_alert=True)
             return True
@@ -247,28 +308,67 @@ async def handle_finance_callback(update: Update, context: ContextTypes.DEFAULT_
             return True
         participants = draft["participants"]
         try:
-            result = apply_expense(
-                chat_id, user_id, participants, _kopecks_to_rubles(draft["amount_kopecks"]),
-                idempotency_key=f"draft:{token}",
-            )
+            if draft["kind"] == "select_loan":
+                result = apply_loan(
+                    chat_id, user_id, participants[0], _kopecks_to_rubles(draft["amount_kopecks"]),
+                    idempotency_key=f"draft:{token}",
+                )
+            else:
+                result = apply_expense(
+                    chat_id, user_id, participants, _kopecks_to_rubles(draft["amount_kopecks"]),
+                    idempotency_key=f"draft:{token}",
+                )
         except ValueError as e:
             await query.edit_message_text(f"❌ {html.escape(str(e))}", parse_mode="HTML")
             return True
         shares = result.get("shares", {})
         share_text = format_rubles(result.get("share_kopecks", 0))
-        names = get_all_users_except(chat_id, user_id)
+        total_text = format_rubles(result.get("total_kopecks", 0))
+        names = get_user_names(chat_id)
+        is_loan = result.get("mode") == "loan"
+
+        def display_name(uid) -> str:
+            return html.escape(names.get(str(uid), str(uid)))
+
         details = []
         for uid, kop in shares.items():
-            if str(uid) == str(user_id):
-                uname = "Ты"
-            else:
-                uname = html.escape(names.get(str(uid), str(uid)))
-            details.append(f"• {uname}: <code>{format_rubles(kop)}</code> р.")
-        await query.edit_message_text(
-            f"✅ Записано! Всего <code>{format_rubles(result.get('total_kopecks', 0))}</code> р.\n"
-            f"Доли (ориентир по {share_text} р.):\n" + "\n".join(details),
-            parse_mode="HTML",
-        )
+            details.append(f"• {display_name(uid)} — <code>{format_rubles(kop)} ₽</code>")
+
+        balances = get_balances(chat_id)
+        balance_lines = []
+        for debtor_id in sorted(balances, key=lambda uid: display_name(uid).lower()):
+            for creditor_id, kop in balances[debtor_id].items():
+                if kop <= 0:
+                    continue
+                balance_lines.append(
+                    f"• <b>{display_name(debtor_id)}</b> ➡️ <b>{display_name(creditor_id)}</b> "
+                    f"— <code>{format_rubles(kop)} ₽</code>"
+                )
+        balance_block = "\n".join(balance_lines) if balance_lines else "✨ Все в расчёте — долгов нет!"
+
+        payer_label = display_name(user_id)
+        if is_loan:
+            text = (
+                "✅ <b>Долг записан!</b>\n\n"
+                f"💳 <b>Дал в долг:</b> {payer_label}\n"
+                f"🙋 <b>Должник:</b> {display_name(participants[0])}\n"
+                f"💸 <b>Сумма:</b> <code>{total_text} ₽</code>\n\n"
+                "📊 <b>Баланс после операции</b>\n"
+                + balance_block
+                + "\n\n<i>Ошиблись? Напиши «отмени последнее».</i>"
+            )
+        else:
+            text = (
+                "✅ <b>Расход записан!</b>\n\n"
+                f"💳 <b>Плательщик:</b> {payer_label}\n"
+                f"💸 <b>Сумма:</b> <code>{total_text} ₽</code>\n"
+                f"👥 <b>Доли</b> (ориентир по {share_text} ₽):\n"
+                + "\n".join(details)
+                + "\n\n📊 <b>Баланс после операции</b>\n"
+                + balance_block
+                + "\n\n<i>Ошиблись? Напиши «отмени последнее».</i>"
+            )
+        await query.edit_message_text(text, parse_mode="HTML")
         return True
 
     if data.startswith("f_cancel:"):

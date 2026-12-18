@@ -31,6 +31,8 @@ from config import BOT_TOKEN
 from handlers.base import start # Импортируем напрямую start
 from handlers.help_handler import help_command
 from handlers.pro_handlers import pro_request_command
+from handlers.style_handlers import show_style_selection
+from handlers.menu_handlers import show_main_menu
 from handlers.common_handlers import (
     show_model_selection, handle_private,
     handle_group, callback_handler, handle_voice,
@@ -122,8 +124,10 @@ async def post_init(application):
     try:
         await application.bot.set_my_commands([
             BotCommand("start", "Главное меню"),
+            BotCommand("menu", "Открыть меню"),
             BotCommand("help", "Все команды и подсказки"),
             BotCommand("model", "Выбрать модель ИИ"),
+            BotCommand("style", "Стиль общения"),
             BotCommand("profile", "Настроить профиль питания"),
             BotCommand("cancel", "Отменить текущее действие"),
             BotCommand("status", "Мой статус и остаток лимита"),
@@ -176,14 +180,18 @@ def main():
 
     # 2. Основные команды и кнопки
     app.add_handler(CommandHandler("start", start)) # Используем start напрямую
+    app.add_handler(CommandHandler("menu", show_main_menu))
+    app.add_handler(MessageHandler(filters.Regex(r'^📋 Меню$'), show_main_menu))
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("hide_menu", hide_menu))
     app.add_handler(MessageHandler(filters.Regex('^🥗 Нутрициолог$'), show_nutrition_menu))
     app.add_handler(MessageHandler(filters.Regex('^🏋️ Тренировки$'), show_workouts_menu))
     app.add_handler(MessageHandler(filters.Regex('^🤖 Сменить модель$'), show_model_selection))
+    app.add_handler(MessageHandler(filters.Regex('^🎭 Стиль общения$'), show_style_selection))
     
     # Старые команды для обратной совместимости
     app.add_handler(CommandHandler("model", show_model_selection))
+    app.add_handler(CommandHandler("style", show_style_selection))
 
     # 2.1. Лимиты, PRO и админ-панель
     app.add_handler(CommandHandler("status", limit_command))

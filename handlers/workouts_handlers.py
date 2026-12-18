@@ -55,7 +55,7 @@ def get_workouts_inline_keyboard() -> InlineKeyboardMarkup:
         [InlineKeyboardButton("💪 Мои тренировки", callback_data="workouts_my"),
          InlineKeyboardButton("➕ Добавить тренировку", callback_data="workouts_add")],
         [InlineKeyboardButton("📈 Статистика тренировок", callback_data="workouts_stats")],
-        [InlineKeyboardButton("⬅️ Назад", callback_data="main_menu")]
+        [InlineKeyboardButton("⬅️ Назад", callback_data="menu:home")]
     ]
     return InlineKeyboardMarkup(keyboard)
 

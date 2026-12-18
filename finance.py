@@ -212,6 +212,13 @@ def get_all_users_except(chat_id, exclude_id) -> dict[str, str]:
         return {row["user_id"]: row["name"] for row in rows}
 
 
+def get_user_names(chat_id) -> dict[str, str]:
+    """Все известные пользователи чата: {user_id: name}."""
+    _ensure_db()
+    with _connect() as conn:
+        return _get_names(conn, str(chat_id))
+
+
 def _get_names(conn: sqlite3.Connection, chat_id: str) -> dict[str, str]:
     rows = conn.execute(
         "SELECT user_id, name FROM users WHERE chat_id = ?", (str(chat_id),)
@@ -350,6 +357,51 @@ def apply_expense(chat_id, payer_id, participant_ids, total_amount, description:
         }
 
 
+def apply_loan(chat_id, creditor_id, debtor_id, total_amount, description: str | None = None,
+               source_message_id: int | None = None, idempotency_key: str | None = None) -> dict:
+    """
+    Записывает долг без деления: кредитор дал должнику всю сумму,
+    должник должен её полностью. Плательщик в долях получает 0.
+    """
+    _ensure_db()
+    creditor_id, debtor_id = str(creditor_id), str(debtor_id)
+    if creditor_id == debtor_id:
+        raise ValueError("Нельзя дать в долг самому себе.")
+    total_kop = rubles_to_kopecks(total_amount)
+
+    with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if idempotency_key:
+            existing = conn.execute(
+                "SELECT id FROM transactions WHERE idempotency_key = ?", (idempotency_key,)
+            ).fetchone()
+            if existing:
+                conn.rollback()
+                return {"transaction_id": existing["id"], "duplicate": True}
+        _check_participants(conn, str(chat_id), creditor_id, [debtor_id])
+        shares = {creditor_id: 0, debtor_id: total_kop}
+
+        cur = conn.execute(
+            """INSERT INTO transactions
+               (chat_id, created_at, actor_id, type, amount, description, source_message_id, idempotency_key)
+               VALUES (?, ?, ?, 'expense', ?, ?, ?, ?)""",
+            (str(chat_id), _now_iso(), creditor_id, total_kop, description, source_message_id, idempotency_key),
+        )
+        tx_id = cur.lastrowid
+        conn.executemany(
+            "INSERT INTO expense_shares (transaction_id, user_id, share) VALUES (?, ?, ?)",
+            [(tx_id, uid, share) for uid, share in shares.items()],
+        )
+        conn.commit()
+        return {
+            "transaction_id": tx_id,
+            "mode": "loan",
+            "total_kopecks": total_kop,
+            "share_kopecks": total_kop,
+            "shares": shares,
+        }
+
+
 def settle_debt(chat_id, debtor_id, creditor_id, amount) -> tuple[bool, str]:
     """Фиксирует возврат долга (частичный или полный) как запись в журнале."""
     _ensure_db()
@@ -410,6 +462,18 @@ def get_detailed_report(chat_id) -> str:
     return "<b>💸 Список долгов:</b>\n\n" + "\n".join(lines)
 
 
+def _format_short_date(iso: str) -> str:
+    """Короткая дата для истории: «16.12 21:06» (с годом, если он не текущий)."""
+    raw = (iso or "").strip()
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return raw[:16].replace("T", " ")
+    if dt.year == datetime.now().year:
+        return dt.strftime("%d.%m %H:%M")
+    return dt.strftime("%d.%m.%y %H:%M")
+
+
 def get_history(chat_id, limit: int = 10) -> str:
     _ensure_db()
     limit = max(1, min(int(limit), 30))
@@ -419,27 +483,62 @@ def get_history(chat_id, limit: int = 10) -> str:
             (str(chat_id), limit),
         ).fetchall()
         names = _get_names(conn, str(chat_id))
+        shares_by_tx: dict[int, list[tuple[str, int]]] = {}
+        expense_ids = [r["id"] for r in rows if r["type"] == "expense"]
+        if expense_ids:
+            placeholders = ",".join("?" for _ in expense_ids)
+            share_rows = conn.execute(
+                f"SELECT transaction_id, user_id, share FROM expense_shares "
+                f"WHERE transaction_id IN ({placeholders}) ORDER BY rowid",
+                expense_ids,
+            ).fetchall()
+            for sr in share_rows:
+                shares_by_tx.setdefault(sr["transaction_id"], []).append(
+                    (sr["user_id"], sr["share"])
+                )
     if not rows:
         return "📜 Журнал операций пока пуст."
-    type_labels = {
-        "expense": "🧾 расход",
-        "settlement": "💰 возврат",
-        "adjustment": "📝 корректировка",
-        "reversal": "↩️ отмена",
-    }
-    lines = ["<b>📜 Последние операции:</b>"]
+
+    def person(uid) -> str:
+        uid = str(uid)
+        return f"<b>{html.escape(names.get(uid, uid))}</b>"
+
+    blocks: list[str] = []
     for r in reversed(rows):
-        actor = html.escape(names.get(r["actor_id"], r["actor_id"]))
-        label = type_labels.get(r["type"], r["type"])
-        amount = format_rubles(r["amount"])
-        date = html.escape((r["created_at"] or "")[:16].replace("T", " "))
-        line = f"<code>{date}</code> {label}: {actor} — <code>{amount}</code> р."
-        if r["type"] == "settlement" and r["counterparty_id"]:
-            line += f" → {html.escape(names.get(r['counterparty_id'], r['counterparty_id']))}"
-        if r["description"]:
-            line += f" ({html.escape(r['description'])})"
-        lines.append(line)
-    return "\n".join(lines)
+        date = f"<code>{html.escape(_format_short_date(r['created_at']))}</code>"
+        actor = person(r["actor_id"])
+        amount = f"<code>{format_rubles(r['amount'])} ₽</code>"
+        description = f" · {html.escape(r['description'])}" if r["description"] else ""
+        tx_type = r["type"]
+        if tx_type == "expense":
+            shares = shares_by_tx.get(r["id"], [])
+            others = [(uid, share) for uid, share in shares if str(uid) != str(r["actor_id"])]
+            payer_share = next(
+                (share for uid, share in shares if str(uid) == str(r["actor_id"])), 0
+            )
+            if payer_share == 0 and len(others) == 1 and others[0][1] > 0:
+                debtor = person(others[0][0])
+                lines = [f"💸 {date} · {actor} дал в долг {amount} → {debtor}{description}"]
+            else:
+                lines = [f"🧾 {date} · {actor} оплатил {amount}{description}"]
+                participants = [person(uid) for uid, _ in others]
+                if participants:
+                    lines.append("👥 Участники: " + ", ".join(participants))
+        elif tx_type == "settlement":
+            creditor = person(r["counterparty_id"]) if r["counterparty_id"] else "—"
+            if r["description"] == "Возврат долга":
+                description = ""
+            lines = [f"💰 {date} · {actor} вернул {amount} → {creditor}{description}"]
+        elif tx_type == "adjustment":
+            target = person(r["counterparty_id"]) if r["counterparty_id"] else "—"
+            lines = [f"📝 {date} · {actor} → {target}: {amount}{description}"]
+        elif tx_type == "reversal":
+            description = ""
+            lines = [f"↩️ {date} · отмена операции · {actor} · {amount}"]
+        else:
+            lines = [f"• {date} · {actor} · {amount}{description}"]
+        blocks.append("\n".join(lines))
+    return "<b>📜 История операций</b>\n\n" + "\n\n".join(blocks)
 
 
 def undo_last(chat_id, actor_id=None) -> tuple[bool, str]:

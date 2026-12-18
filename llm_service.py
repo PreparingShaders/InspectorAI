@@ -550,6 +550,19 @@ async def process_llm(update, context, query, selected_model=None, selected_prov
     return result
 
 
+def _get_user_character(update) -> str | None:
+    """Стиль общения пользователя из update (None = стиль по умолчанию)."""
+    user = getattr(update, "effective_user", None)
+    uid = getattr(user, "id", None)
+    if not isinstance(uid, int):
+        return None
+    try:
+        from handlers.state import user_character
+    except Exception:
+        return None
+    return user_character.get(uid)
+
+
 async def _process_llm_inner(update, context, query, selected_model=None, selected_provider=None,
                              thread_id=None, mode="chat", image_data=None,
                              suppress_direct_reply=False, system_prompt_override: str | None = None):
@@ -560,7 +573,8 @@ async def _process_llm_inner(update, context, query, selected_model=None, select
     if system_prompt_override:
         system_instruction = system_prompt_override
     else:
-        system_instruction = get_system_prompt(mode)
+        character = _get_user_character(update) if mode == "chat" else None
+        system_instruction = get_system_prompt(mode, character=character)
 
     # Фактчек возвращает JSON, который нельзя показывать пользователю напрямую:
     # для него отключаем стриминг и после ответа модели валидируем/рендерим HTML.
