@@ -25,6 +25,8 @@ from handlers.state import (
     authorized_users, user_selected_model, user_selected_nutrition_model, user_selected_provider
 )
 from handlers.finance_handlers import handle_group_finance, handle_finance_callback
+from handlers.style_handlers import handle_style_callback
+from handlers.menu_handlers import handle_menu_callback
 from handlers.nutrition_handlers import handle_nutrition_photo, confirm_meal_callback, handle_nutrition_callback
 from handlers.workouts_handlers import handle_workouts_callback # Новый импорт
 
@@ -75,6 +77,7 @@ async def show_model_selection(update: Update, context: ContextTypes.DEFAULT_TYP
 
     keyboard.append([InlineKeyboardButton("🤖 Автовыбор для чата", callback_data="sel:auto_chat")])
     keyboard.append([InlineKeyboardButton("🥗 Автовыбор для еды", callback_data="sel:auto_nutrition")])
+    keyboard.append([InlineKeyboardButton("⬅️ В меню", callback_data="menu:home")])
 
     reply_markup = InlineKeyboardMarkup(keyboard)
     text = "<b>Выбор модели ИИ</b>"
@@ -365,7 +368,15 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if user_id not in authorized_users:
         await query.answer(text=access.auth_denied_text(user_id), show_alert=True)
         return
-    
+
+    if data and data.startswith("sty:"):
+        await handle_style_callback(update, context)
+        return
+
+    if data and data.startswith("menu:"):
+        await handle_menu_callback(update, context)
+        return
+
     await query.answer()
 
     if await handle_finance_callback(update, context):

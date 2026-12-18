@@ -121,16 +121,18 @@ async def test_role_change_notifies_target_and_updates_keyboard():
     bot = SimpleNamespace(send_message=AsyncMock())
     context = SimpleNamespace(bot=bot)
 
-    # Понижаем админа -> ему уходит клавиатура без кнопки панели.
+    # Понижаем админа -> меню без раздела админ-панели, появляется заявка PRO.
     q = _query(ADMIN_ID, f"adm:role:{TARGET_ID}:user")
     await ah.admin_callback(SimpleNamespace(callback_query=q), context)
     assert not access.is_admin(TARGET_ID)
     sent = bot.send_message.await_args
     assert sent.kwargs["chat_id"] == TARGET_ID
     kb = sent.kwargs["reply_markup"]
-    labels = [btn.text for row in kb.keyboard for btn in row]
-    assert "🛠 Админ-панель" not in labels
-    assert "⭐ Запросить PRO" in labels
+    assert [btn.text for row in kb.keyboard for btn in row] == ["📋 Меню"]
+    from handlers.menu_handlers import main_menu_view
+
+    menu_cb = [btn.callback_data for row in main_menu_view(TARGET_ID)[1].inline_keyboard for btn in row]
+    assert "menu:admin" not in menu_cb and "menu:pro" in menu_cb
 
     # Пониженный не может вернуть права через панель/команду.
     q = _query(TARGET_ID, f"adm:role:{TARGET_ID}:admin")
@@ -138,14 +140,15 @@ async def test_role_change_notifies_target_and_updates_keyboard():
     assert not access.is_admin(TARGET_ID)
     q.edit_message_text.assert_not_awaited()
 
-    # Возвращаем админа -> клавиатура с кнопкой панели.
+    # Возвращаем админа -> в меню снова есть админ-панель.
     bot.send_message.reset_mock()
     q = _query(ADMIN_ID, f"adm:role:{TARGET_ID}:admin")
     await ah.admin_callback(SimpleNamespace(callback_query=q), context)
     assert access.is_admin(TARGET_ID)
     kb = bot.send_message.await_args.kwargs["reply_markup"]
-    labels = [btn.text for row in kb.keyboard for btn in row]
-    assert "🛠 Админ-панель" in labels
+    assert [btn.text for row in kb.keyboard for btn in row] == ["📋 Меню"]
+    menu_cb = [btn.callback_data for row in main_menu_view(TARGET_ID)[1].inline_keyboard for btn in row]
+    assert "menu:admin" in menu_cb
 
 
 @pytest.mark.asyncio
@@ -165,8 +168,11 @@ async def test_pro_role_assignment_and_no_user_management():
     assert sent.kwargs["chat_id"] == TARGET_ID
     assert "PRO" in sent.kwargs["text"]
     labels = [btn.text for row in sent.kwargs["reply_markup"].keyboard for btn in row]
-    assert "🛠 Админ-панель" not in labels
-    assert "⭐ Запросить PRO" not in labels
+    assert labels == ["📋 Меню"]
+    from handlers.menu_handlers import main_menu_view
+
+    menu_cb = [btn.callback_data for row in main_menu_view(TARGET_ID)[1].inline_keyboard for btn in row]
+    assert "menu:admin" not in menu_cb and "menu:pro" not in menu_cb
 
     # Карточка показывает PRO и безлимит.
     text, kb = ah._user_card_view(TARGET_ID)

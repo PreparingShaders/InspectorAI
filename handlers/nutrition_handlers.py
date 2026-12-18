@@ -41,7 +41,7 @@ def get_nutrition_inline_keyboard() -> InlineKeyboardMarkup:
          InlineKeyboardButton("📈 Статистика", callback_data="nutrition_stats")],
         [InlineKeyboardButton("❓ Что съесть?", callback_data="nutrition_recipe"),
          InlineKeyboardButton("⚙️ Профиль", callback_data="nutrition_profile")],
-        [InlineKeyboardButton("⬅️ Назад", callback_data="main_menu")]
+        [InlineKeyboardButton("⬅️ Назад", callback_data="menu:home")]
     ]
     return InlineKeyboardMarkup(keyboard)
 

@@ -574,7 +574,8 @@ def _panel_home_view() -> tuple[str, InlineKeyboardMarkup]:
          InlineKeyboardButton("➕ Добавить", callback_data="adm:add")],
         [InlineKeyboardButton("📈 Статистика", callback_data="adm:stats"),
          InlineKeyboardButton("🔄 Обновить", callback_data="adm:home")],
-        [InlineKeyboardButton("✖ Закрыть", callback_data="adm:close")],
+        [InlineKeyboardButton("⬅️ В меню", callback_data="menu:home"),
+         InlineKeyboardButton("✖ Закрыть", callback_data="adm:close")],
     ])
     return text, keyboard
 
@@ -648,6 +649,10 @@ def _user_card_view(uid: int) -> tuple[str, InlineKeyboardMarkup]:
     ]
     if user.added_by:
         lines.append(f"Добавил: <code>{user.added_by}</code>")
+    all_settings = settings_store.load_all_settings().get(uid, {})
+    style_key = config.normalize_character(all_settings.get("character"))
+    style_meta = config.PROMPT_CHARACTERS[style_key]
+    lines.append(f"Стиль: {style_meta['emoji']} {style_meta['title']}")
 
     rows = []
     if user.role == "admin":
@@ -690,6 +695,15 @@ def _user_card_view(uid: int) -> tuple[str, InlineKeyboardMarkup]:
     row3.append(InlineKeyboardButton("🗑 Удалить навсегда",
                                      callback_data=f"adm:purge:{uid}"))
     rows.append(row3)
+    style_buttons = []
+    for key, meta in config.PROMPT_CHARACTERS.items():
+        mark = "✅ " if key == style_key else ""
+        style_buttons.append(InlineKeyboardButton(
+            f"{mark}{meta['emoji']} {meta['title']}",
+            callback_data=f"adm:style:{uid}:{key}",
+        ))
+    for i in range(0, len(style_buttons), 2):
+        rows.append(style_buttons[i:i + 2])
     rows.append([
         InlineKeyboardButton("⬅️ К списку", callback_data="adm:users:0"),
         InlineKeyboardButton("🏠 В панель", callback_data="adm:home"),
@@ -848,6 +862,17 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 changed = access.set_role(uid, role)
                 if changed and (previous is None or previous.role != role):
                     await _notify_role_change(context, uid, role, previous)
+            text, kb = _user_card_view(uid)
+            await _safe_edit(query, text, kb)
+        elif action == "style" and len(parts) >= 4 and parts[2].isdigit():
+            uid, key = int(parts[2]), parts[3]
+            if key in config.PROMPT_CHARACTERS:
+                settings_store.save_setting(uid, "character", key)
+                try:
+                    from handlers.state import user_character
+                    user_character[uid] = key
+                except Exception:
+                    pass
             text, kb = _user_card_view(uid)
             await _safe_edit(query, text, kb)
         elif action == "block":

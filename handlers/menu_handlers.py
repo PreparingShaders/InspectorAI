@@ -1,0 +1,126 @@
+"""Главное меню бота в чате: одна кнопка внизу + навигация инлайн-кнопками."""
+from __future__ import annotations
+
+import html
+
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.error import BadRequest
+from telegram.ext import ContextTypes
+
+import access
+import config
+from handlers.state import authorized_users, user_character
+
+MENU_BUTTON_TEXT = "📋 Меню"
+
+
+def back_to_menu_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("⬅️ В меню", callback_data="menu:home"),
+    ]])
+
+
+def main_menu_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    rows = [
+        [
+            InlineKeyboardButton("🥗 Нутрициолог", callback_data="menu:nutrition"),
+            InlineKeyboardButton("🏋️ Тренировки", callback_data="menu:workouts"),
+        ],
+        [
+            InlineKeyboardButton("📊 Полный анализ", callback_data="menu:analysis"),
+            InlineKeyboardButton("🤖 Сменить модель", callback_data="menu:model"),
+        ],
+        [
+            InlineKeyboardButton("🎭 Стиль общения", callback_data="menu:style"),
+            InlineKeyboardButton("👤 Мой статус", callback_data="menu:status"),
+        ],
+    ]
+    if access.is_admin(user_id):
+        rows.append([InlineKeyboardButton("🛠 Админ-панель", callback_data="menu:admin")])
+    elif not access.is_pro(user_id):
+        rows.append([InlineKeyboardButton("⭐ Запросить PRO", callback_data="menu:pro")])
+
+    account = access.get_user(user_id)
+    name = ""
+    if account:
+        name = account.first_name or (f"@{account.username}" if account.username else "")
+    style_key = config.normalize_character(user_character.get(int(user_id)))
+    style_meta = config.PROMPT_CHARACTERS[style_key]
+    greeting = f"Привет, {html.escape(name)}! " if name else ""
+    text = (
+        "<b>📋 Главное меню</b>\n\n"
+        f"{greeting}Выбери раздел:\n"
+        f"🎭 Стиль общения: {style_meta['emoji']} {style_meta['title']}"
+    )
+    return text, InlineKeyboardMarkup(rows)
+
+
+async def _edit_or_send(update: Update, text: str, kb: InlineKeyboardMarkup) -> None:
+    if update.callback_query:
+        try:
+            await update.callback_query.edit_message_text(
+                text, reply_markup=kb, parse_mode="HTML"
+            )
+        except BadRequest as e:
+            if "not modified" not in str(e).lower():
+                raise
+    else:
+        await update.effective_message.reply_text(
+            text, reply_markup=kb, parse_mode="HTML"
+        )
+
+
+async def show_main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Показывает главное меню (по кнопке «📋 Меню» или /menu)."""
+    user = update.effective_user
+    if not user:
+        return
+    if user.id not in authorized_users:
+        await update.effective_message.reply_text(access.auth_denied_text(user.id))
+        return
+    text, kb = main_menu_view(user.id)
+    await _edit_or_send(update, text, kb)
+
+
+async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    """Навигация по инлайн-меню (callback_data = menu:<раздел>)."""
+    query = update.callback_query
+    data = query.data or ""
+    if not data.startswith("menu:"):
+        return False
+    action = data.split(":", 1)[1]
+    try:
+        await query.answer()
+    except BadRequest:
+        pass
+
+    if action == "home":
+        text, kb = main_menu_view(query.from_user.id)
+        await _edit_or_send(update, text, kb)
+    elif action == "nutrition":
+        from handlers.nutrition_handlers import show_nutrition_menu
+        await show_nutrition_menu(update, context)
+    elif action == "workouts":
+        from handlers.workouts_handlers import show_workouts_menu
+        await show_workouts_menu(update, context)
+    elif action == "model":
+        from handlers.common_handlers import show_model_selection
+        await show_model_selection(update, context)
+    elif action == "style":
+        from handlers.style_handlers import show_style_selection
+        await show_style_selection(update, context)
+    elif action == "status":
+        from handlers.admin_handlers import _user_status_text
+        text = _user_status_text(query.from_user.id) or access.auth_denied_text(query.from_user.id)
+        await _edit_or_send(update, text, back_to_menu_keyboard())
+    elif action == "pro":
+        from handlers.pro_handlers import pro_request_command
+        await pro_request_command(update, context)
+    elif action == "admin":
+        if not access.is_admin(query.from_user.id):
+            await _edit_or_send(update, "⛔ Только для администраторов.", back_to_menu_keyboard())
+            return True
+        from handlers.admin_handlers import _panel_home_view
+        text, kb = _panel_home_view()
+        await _edit_or_send(update, text, kb)
+    return True

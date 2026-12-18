@@ -58,6 +58,11 @@ def _clear_user_data_for_analysis(context: ContextTypes.DEFAULT_TYPE):
 
 async def start_full_stat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     user_id = update.effective_user.id
+    if update.callback_query:
+        try:
+            await update.callback_query.answer()
+        except Exception:
+            pass
     if user_id not in authorized_users:
         await update.effective_message.reply_text(access.auth_denied_text(user_id))
         return ConversationHandler.END
@@ -254,7 +259,10 @@ async def cancel_analysis(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     return ConversationHandler.END
 
 full_stat_conversation_handler = ConversationHandler(
-    entry_points=[MessageHandler(filters.Regex('^📊 Полный анализ$'), start_full_stat)],
+    entry_points=[
+        MessageHandler(filters.Regex('^📊 Полный анализ$'), start_full_stat),
+        CallbackQueryHandler(start_full_stat, pattern=r'^menu:analysis$'),
+    ],
     states={
         ASK_PROFILE_UPDATE: [CallbackQueryHandler(handle_profile_update_choice)],
         HANDLE_PROFILE_INPUT: [MessageHandler(filters.TEXT & ~filters.COMMAND, handle_profile_input)],
