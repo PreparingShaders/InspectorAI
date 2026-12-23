@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import html
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update, WebAppInfo
 from telegram.error import BadRequest
 from telegram.ext import ContextTypes
 
@@ -26,7 +26,16 @@ def back_to_menu_keyboard() -> InlineKeyboardMarkup:
     ]])
 
 
-def main_menu_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
+def _chat_is_private(update) -> bool:
+    chat = getattr(update, "effective_chat", None)
+    if chat is None:
+        query = getattr(update, "callback_query", None)
+        message = getattr(query, "message", None) if query else None
+        chat = getattr(message, "chat", None) if message else None
+    return getattr(chat, "type", "private") == "private"
+
+
+def main_menu_view(user_id: int, include_web_app: bool = True) -> tuple[str, InlineKeyboardMarkup]:
     rows = [
         [
             InlineKeyboardButton("🥗 Нутрициолог", callback_data="menu:nutrition"),
@@ -50,6 +59,13 @@ def main_menu_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
                 "🔊 Озвучка ответов: "
                 + ("вкл" if get_voice_replies(user_id) else "выкл"),
                 callback_data="menu:tts",
+            ),
+        ])
+    if include_web_app:
+        rows.append([
+            InlineKeyboardButton(
+                "🌐 Открыть MyLofi",
+                web_app=WebAppInfo(url=config.MYLOFI_WEBAPP_URL),
             ),
         ])
     if access.is_admin(user_id):
@@ -102,7 +118,7 @@ async def show_main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if user.id not in authorized_users:
         await update.effective_message.reply_text(access.auth_denied_text(user.id))
         return
-    text, kb = main_menu_view(user.id)
+    text, kb = main_menu_view(user.id, include_web_app=_chat_is_private(update))
     await _edit_or_send(update, text, kb)
 
 
@@ -119,7 +135,7 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         pass
 
     if action == "home":
-        text, kb = main_menu_view(query.from_user.id)
+        text, kb = main_menu_view(query.from_user.id, include_web_app=_chat_is_private(update))
         await _edit_or_send(update, text, kb)
     elif action == "nutrition":
         from handlers.nutrition_handlers import show_nutrition_menu

@@ -2,11 +2,20 @@ import html
 import json
 import logging
 import re
-from telegram import Update, ReplyKeyboardMarkup, KeyboardButton
+from urllib.parse import quote
+from telegram import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
+    Update,
+    WebAppInfo,
+)
 from telegram.ext import ContextTypes, ConversationHandler
 
 from handlers.state import authorized_users
 import access
+import config
 from utils import to_html, get_model_short_name
 
 
@@ -21,6 +30,23 @@ def get_main_keyboard(is_admin: bool = False, is_pro: bool = False) -> ReplyKeyb
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     if user_id in authorized_users:
+        args = getattr(context, "args", None) or []
+        payload = str(args[0]).strip() if args else ""
+        chat_type = getattr(getattr(update, "effective_chat", None), "type", "private")
+        if chat_type == "private" and payload.startswith("link_"):
+            code = payload[5:]
+            if re.fullmatch(r"[A-Za-z0-9_-]{4,64}", code):
+                url = f"{config.MYLOFI_WEBAPP_URL}/?link_code={quote(code, safe='')}"
+                await update.effective_message.reply_text(
+                    "🔗 Нажмите кнопку ниже, чтобы привязать Telegram к аккаунту MyLofi.",
+                    reply_markup=InlineKeyboardMarkup([[
+                        InlineKeyboardButton(
+                            "🔗 Привязать Telegram",
+                            web_app=WebAppInfo(url=url),
+                        )
+                    ]]),
+                )
+                return
         await update.effective_message.reply_text(
             "📋 <b>Меню под рукой</b> — кнопка внизу экрана. Нажми её в любой момент, "
             "чтобы открыть меню заново.",

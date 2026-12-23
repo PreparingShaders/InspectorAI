@@ -11,6 +11,9 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 OPEN_ROUTER_API_KEY = os.getenv("OPEN_ROUTER_API_KEY")
 BOT_USERNAME = os.getenv("BOT_USERNAME", "").lstrip("@").lower()
 
+# Публичный URL MyLofi Mini App (открывается кнопками web_app в Telegram).
+MYLOFI_WEBAPP_URL = (os.getenv("MYLOFI_WEBAPP_URL") or "https://mylofi.live").rstrip("/")
+
 # URL твоего воркера на Cloudflare
 WORKER_URL = os.getenv("WORKER_URL", "https://inspectorgpt.classname1984.workers.dev")
 

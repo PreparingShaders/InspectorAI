@@ -15,7 +15,7 @@ warnings.filterwarnings("ignore", category=UserWarning, module='telegram.ext')
 
 import logging
 import asyncio
-from telegram import BotCommand, Update
+from telegram import BotCommand, MenuButtonWebApp, Update, WebAppInfo
 from telegram.ext import (
     ApplicationBuilder,
     CommandHandler,
@@ -27,6 +27,7 @@ from telegram.ext import (
 )
 
 import access
+import config
 from config import BOT_TOKEN
 from handlers.base import start # Импортируем напрямую start
 from handlers.help_handler import help_command
@@ -135,6 +136,15 @@ async def post_init(application):
         ])
     except Exception as e:
         logging.warning("Не удалось установить меню команд: %s", e)
+    try:
+        await application.bot.set_chat_menu_button(
+            menu_button=MenuButtonWebApp(
+                text="MyLofi",
+                web_app=WebAppInfo(url=config.MYLOFI_WEBAPP_URL),
+            )
+        )
+    except Exception as e:
+        logging.warning("Не удалось установить кнопку меню MyLofi: %s", e)
 
 
 def main():

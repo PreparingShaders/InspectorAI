@@ -121,6 +121,13 @@
 
 ---
 
+## 🌐 MyLofi Mini App
+- Публичный URL мини-приложения задаётся в `.env`: `MYLOFI_WEBAPP_URL` (по умолчанию `https://mylofi.live`).
+- В главном меню бота есть кнопка «🌐 Открыть MyLofi» (`web_app`), а постоянная кнопка меню чата ведёт в MyLofi. На мобильных Mini App сам запрашивает fullscreen-режим.
+- Deep-link привязки аккаунта: `/start link_<code>` — бот отвечает кнопкой «🔗 Привязать Telegram» с `web_app` на `MYLOFI_WEBAPP_URL/?link_code=<code>`. SQLite-базы и модули бота при этом не изменяются.
+
+---
+
 ## 🛠 Технологии и архитектура
 
 *   **Язык:** Python 3.10+ (CI проверяет на 3.12).
