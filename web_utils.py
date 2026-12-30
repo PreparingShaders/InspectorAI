@@ -70,6 +70,21 @@ _PAGES_TIMEOUT = 12.0
 _MEDIA_FEED_CACHE: dict[str, tuple[float, list[dict]]] = {}
 _GDELT_COOLDOWN_UNTIL = 0.0
 
+# Сетевые поиски/загрузки фактчека идут в отдельном ограниченном пуле потоков.
+# Это важно: asyncio.wait_for не умеет прерывать синхронный requests/DDGS, и
+# зависший поток в общем default-executor'е мог бы навсегда занять всех
+# воркеров и подвесить весь бот (озвучка, модели, бэкапы и т.д.).
+_WEB_EXECUTOR_WORKERS = max(4, min(16, int(os.getenv("WEB_SEARCH_WORKERS", "8"))))
+_WEB_EXECUTOR = ThreadPoolExecutor(
+    max_workers=_WEB_EXECUTOR_WORKERS, thread_name_prefix="fc-web",
+)
+
+
+async def _run_sync(fn, *args):
+    """Выполняет синхронную функцию в выделенном пуле потоков фактчека."""
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_WEB_EXECUTOR, fn, *args)
+
 _UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0 Safari/537.36"
@@ -306,11 +321,14 @@ def _extract_article_meta(page_html: str) -> dict:
 
 
 def _fetch_article_sync(url: str, timeout: float = _PAGE_TIMEOUT) -> dict | None:
-    """Загружает страницу статьи (с ограничением размера) и извлекает метаданные."""
+    """Загружает страницу статьи (с ограничением размера и общего времени) и извлекает метаданные."""
+    started = time.monotonic()
+    read_timeout = max(0.05, float(timeout))
     try:
         with requests.get(
             url,
-            timeout=timeout,
+            # connect-таймаут короче, read-таймаут ограничивает ожидание каждого чанка
+            timeout=(min(4.0, read_timeout), read_timeout),
             headers={"User-Agent": _UA, "Accept-Language": "ru,en;q=0.8"},
             stream=True,
         ) as resp:
@@ -328,7 +346,9 @@ def _fetch_article_sync(url: str, timeout: float = _PAGE_TIMEOUT) -> dict | None
                     continue
                 chunks.append(chunk)
                 total += len(chunk)
-                if total >= _PAGE_MAX_BYTES:
+                # Общий дедлайн на скачивание: медленная страница не должна
+                # держать поток-воркер дольше отведённого времени.
+                if total >= _PAGE_MAX_BYTES or time.monotonic() - started >= read_timeout:
                     break
             raw = b"".join(chunks)
     except Exception as e:
@@ -374,7 +394,7 @@ def _search_ddgs_sync(refined_query: str, clean_q: str, period: str) -> list[dic
     last_error: Exception | None = None
     for backend, query, max_results in attempts:
         try:
-            with DDGS() as ddgs:
+            with DDGS(timeout=5) as ddgs:
                 results = list(
                     ddgs.text(
                         query, region="ru-ru", timelimit=period,
@@ -639,7 +659,7 @@ def _search_media_rss_sync(query: str) -> list[dict]:
     now_ts = time.time()
     now_dt = datetime.now(timezone.utc)
 
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    with ThreadPoolExecutor(max_workers=9) as pool:
         futures = [
             pool.submit(_get_feed_items, name, url, now_ts)
             for name, url in _MEDIA_FEEDS
@@ -980,7 +1000,7 @@ async def _enrich_results_with_pages(
     metas = await asyncio.gather(
         *(
             _run_with_timeout(
-                asyncio.to_thread(_fetch_article_sync, results[i]["href"]),
+                _run_sync(_fetch_article_sync, results[i]["href"]),
                 _PAGES_TIMEOUT,
                 f"чтение статьи {results[i]['href']}",
             )
@@ -1073,7 +1093,7 @@ def _normalize_queries(query) -> list[str]:
 async def _search_news_delayed(clean_q: str, period: str, delay: float) -> list[dict]:
     if delay > 0:
         await asyncio.sleep(delay)
-    return await asyncio.to_thread(_search_news_sync, clean_q, period)
+    return await _run_sync(_search_news_sync, clean_q, period)
 
 
 async def get_web_evidence(
@@ -1108,7 +1128,7 @@ async def get_web_evidence(
                 refined_query = clean_q[:160]
             specs.append((
                 "ddgs",
-                asyncio.to_thread(_search_ddgs_sync, refined_query, clean_q, period),
+                _run_sync(_search_ddgs_sync, refined_query, clean_q, period),
             ))
         # Новостные RSS ограничиваем первыми двумя запросами и разносим по времени,
         # чтобы не получать 429 от Google News и таймауты от Bing.
@@ -1119,15 +1139,15 @@ async def get_web_evidence(
             ))
         specs.append((
             "media_rss",
-            asyncio.to_thread(_search_media_rss_sync, " ".join(queries)),
+            _run_sync(_search_media_rss_sync, " ".join(queries)),
         ))
         specs.append((
             "gdelt",
-            asyncio.to_thread(_search_gdelt_sync, queries[0]),
+            _run_sync(_search_gdelt_sync, queries[0]),
         ))
         specs.append((
             "factcheck_tools",
-            asyncio.to_thread(_search_factcheck_tools_sync, queries[0]),
+            _run_sync(_search_factcheck_tools_sync, queries[0]),
         ))
 
         outcomes = await asyncio.gather(

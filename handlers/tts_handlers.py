@@ -108,9 +108,14 @@ async def show_tts_settings(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         await update.effective_message.reply_text(access.auth_denied_text(user.id))
         return
     if not can_use_tts(user.id):
-        await update.effective_message.reply_text(
-            "🔇 Озвучка ответов — экспериментальная функция только для администраторов."
-        )
+        if not config.TTS_ENABLED:
+            await update.effective_message.reply_text(
+                "🔇 Озвучка ответов сейчас отключена."
+            )
+        else:
+            await update.effective_message.reply_text(
+                "🔇 Озвучка ответов — экспериментальная функция только для администраторов."
+            )
         return
     text, kb = _tts_view(user.id)
     await _edit_or_send(update, text, kb)
@@ -129,9 +134,12 @@ async def handle_tts_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
         await query.answer(access.auth_denied_text(user_id), show_alert=True)
         return True
     if not can_use_tts(user_id):
-        await query.answer(
-            "🔇 Озвучка ответов доступна только администраторам.", show_alert=True,
+        msg = (
+            "🔇 Озвучка ответов сейчас отключена."
+            if not config.TTS_ENABLED
+            else "🔇 Озвучка ответов доступна только администраторам."
         )
+        await query.answer(msg, show_alert=True)
         return True
 
     action = data.split(":", 2)[1] if ":" in data else ""

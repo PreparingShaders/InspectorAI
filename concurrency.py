@@ -7,11 +7,54 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Awaitable
 from typing import Any
 
 from telegram import Update
 from telegram.ext import BaseUpdateProcessor
+
+logger = logging.getLogger(__name__)
+
+_background_tasks: set[asyncio.Task] = set()
+
+
+def spawn_background(coro: Awaitable[Any], *, name: str | None = None) -> asyncio.Task | None:
+    """Запускает корутину в фоне, чтобы не держать per-chat блокировку апдейтов.
+
+    Задачи отслеживаются (не собираются GC), ошибки логируются, а не теряются.
+    """
+    try:
+        task = asyncio.create_task(coro, name=name)  # type: ignore[arg-type]
+    except RuntimeError:
+        # Нет запущенного event loop — закрываем корутину, чтобы не было warning.
+        close = getattr(coro, "close", None)
+        if callable(close):
+            close()
+        return None
+    _background_tasks.add(task)
+
+    def _done(finished: asyncio.Task) -> None:
+        _background_tasks.discard(finished)
+        if finished.cancelled():
+            return
+        exc = finished.exception()
+        if exc is not None:
+            logger.error(
+                "Фоновая задача %s завершилась с ошибкой: %s",
+                finished.get_name(), exc, exc_info=exc,
+            )
+
+    task.add_done_callback(_done)
+    return task
+
+
+async def wait_background_tasks(timeout: float | None = None) -> None:
+    """Дожидается фоновых задач (используется в тестах и при остановке)."""
+    pending = list(_background_tasks)
+    if not pending:
+        return
+    await asyncio.wait(pending, timeout=timeout)
 
 
 class PerChatUpdateProcessor(BaseUpdateProcessor):

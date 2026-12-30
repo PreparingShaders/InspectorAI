@@ -20,6 +20,7 @@ from llm_service import process_llm, update_model_mappings
 from transcription import get_transcription_service
 from transcription_cache import get_cached_transcription, save_cached_transcription
 from factcheck import handle_factcheck_callback, pop_pending_context
+from concurrency import spawn_background
 from handlers.bug_handlers import handle_bug_text
 from utils import get_model_short_name, handle_linkfix_callback
 from handlers.state import (
@@ -113,13 +114,18 @@ async def handle_private(update: Update, context: ContextTypes.DEFAULT_TYPE, voi
 
     pending_query = pop_pending_context(chat_id, user_id) if raw_text else None
     if pending_query is not None and raw_text:
-        await process_llm(
-            update, context,
-            f"Исходное утверждение: {pending_query}\nУточнение/контекст: {raw_text}",
-            selected_model=get_selected_model(user_id),
-            mode="inspector",
-            thread_id=message.message_thread_id,
-            skip_cooldown=True,
+        # Полный фактчек может идти десятки секунд — запускаем в фоне, чтобы
+        # не держать per-chat блокировку апдейтов и не «вешать» весь чат.
+        spawn_background(
+            process_llm(
+                update, context,
+                f"Исходное утверждение: {pending_query}\nУточнение/контекст: {raw_text}",
+                selected_model=get_selected_model(user_id),
+                mode="inspector",
+                thread_id=message.message_thread_id,
+                skip_cooldown=True,
+            ),
+            name="factcheck-context",
         )
         return
 
@@ -156,12 +162,16 @@ async def handle_private(update: Update, context: ContextTypes.DEFAULT_TYPE, voi
             final_prompt = f"КОНТЕКСТ ПРЕДЫДУЩЕГО СООБЩЕНИЯ:\n{context_text}\n\nТЕКУЩИЙ ЗАПРОС:\n{raw_text}"
 
     if final_prompt:
-        await process_llm(
+        coro = process_llm(
             update, context, final_prompt,
             selected_model=get_selected_model(user_id),
             mode=mode,
             skip_cooldown=bool(voice_text),
         )
+        if mode == "inspector":
+            spawn_background(coro, name="factcheck")
+        else:
+            await coro
 
 
 async def handle_group(update: Update, context: ContextTypes.DEFAULT_TYPE, voice_text: str = None):
@@ -190,13 +200,16 @@ async def handle_group(update: Update, context: ContextTypes.DEFAULT_TYPE, voice
         clarification = raw_text
         if re.search(trigger_pattern, raw_text.lower()):
             clarification = re.sub(trigger_pattern, '', raw_text, flags=re.IGNORECASE).strip().lstrip(',. ') or raw_text
-        await process_llm(
-            update, context,
-            f"Исходное утверждение: {pending_query}\nУточнение/контекст: {clarification}",
-            selected_model=get_selected_model(user.id),
-            mode="inspector",
-            thread_id=message.message_thread_id,
-            skip_cooldown=True,
+        spawn_background(
+            process_llm(
+                update, context,
+                f"Исходное утверждение: {pending_query}\nУточнение/контекст: {clarification}",
+                selected_model=get_selected_model(user.id),
+                mode="inspector",
+                thread_id=message.message_thread_id,
+                skip_cooldown=True,
+            ),
+            name="factcheck-context",
         )
         return
 
@@ -238,13 +251,17 @@ async def handle_group(update: Update, context: ContextTypes.DEFAULT_TYPE, voice
         final_prompt = user_query
         
     if final_prompt:
-        await process_llm(
+        coro = process_llm(
             update, context, final_prompt,
             selected_model=get_selected_model(update.effective_user.id),
             mode=mode,
             thread_id=message.message_thread_id,
             skip_cooldown=bool(voice_text),
         )
+        if mode == "inspector":
+            spawn_background(coro, name="factcheck")
+        else:
+            await coro
 
 
 _bot_admin_cache: dict[int, tuple[bool, float]] = {}

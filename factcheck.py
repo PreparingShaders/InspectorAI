@@ -15,6 +15,7 @@ from urllib.parse import urlsplit, urlunsplit
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions
 from telegram.error import BadRequest
 
+from concurrency import spawn_background
 from utils import to_html
 
 logger = logging.getLogger(__name__)
@@ -1019,10 +1020,13 @@ async def handle_factcheck_callback(update, context) -> bool:
             await query.answer("🔄 Перепроверяю по свежим источникам…")
         except Exception:
             pass
-        await process_llm(
-            update, context, original, mode="inspector",
-            thread_id=entry.get("thread_id"),
-            skip_cooldown=True,
+        spawn_background(
+            process_llm(
+                update, context, original, mode="inspector",
+                thread_id=entry.get("thread_id"),
+                skip_cooldown=True,
+            ),
+            name="factcheck-recheck",
         )
         return True
 

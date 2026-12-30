@@ -51,8 +51,9 @@ def main_menu_view(user_id: int, include_web_app: bool = True) -> tuple[str, Inl
         ],
         [InlineKeyboardButton("🐞 Сообщить о проблеме", callback_data="menu:bug")],
     ]
-    # Озвучка — экспериментальная фича только для администраторов.
-    show_tts = can_use_tts(user_id)
+    # Озвучка временно отключена глобально (TTS_ENABLED=0): не показываем пункт
+    # меню и не запускаем фоновые задачи даже администраторам.
+    show_tts = bool(config.TTS_ENABLED) and can_use_tts(user_id)
     if show_tts:
         rows.insert(3, [
             InlineKeyboardButton(

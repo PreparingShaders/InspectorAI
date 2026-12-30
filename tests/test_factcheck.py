@@ -1,5 +1,7 @@
 import asyncio
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -1067,9 +1069,13 @@ async def test_factcheck_callbacks_explain_retry_and_add_context(monkeypatch):
     assert process_mock.await_args.kwargs["skip_cooldown"] is True
     assert "простыми словами" in process_mock.await_args.args[2]
 
+    from concurrency import wait_background_tasks
+    await wait_background_tasks(timeout=2)
     process_mock.reset_mock()
     query.data = f"fcr:{token}"
     assert await factcheck.handle_factcheck_callback(update, MagicMock()) is True
+    # Перепроверка запускается в фоне, чтобы не блокировать чат.
+    await wait_background_tasks(timeout=2)
     process_mock.assert_awaited_once()
     assert process_mock.await_args.kwargs["mode"] == "inspector"
     assert process_mock.await_args.kwargs["skip_cooldown"] is True
@@ -1137,6 +1143,9 @@ async def test_private_message_uses_pending_factcheck_context(monkeypatch):
         effective_message=message,
     )
     await common_handlers.handle_private(update, SimpleNamespace())
+    # Фактчек с уточнением идёт фоновой задачей, чтобы не держать чат.
+    from concurrency import wait_background_tasks
+    await wait_background_tasks(timeout=2)
     process_mock.assert_awaited_once()
     args, kwargs = process_mock.await_args
     assert kwargs["mode"] == "inspector"
@@ -1168,3 +1177,212 @@ async def test_get_web_evidence_limits_news_rss_queries(monkeypatch):
     bundle = await web_utils.get_web_evidence(["q1", "q2", "q3", "q4"], fetch_pages=False)
     assert bundle is not None
     assert news_calls == ["q1", "q2"]
+
+
+# ─── Защита от зависаний фактчека ─────────────────────────
+
+@pytest.mark.asyncio
+async def test_plan_factcheck_times_out_hanging_provider_and_uses_fallback(monkeypatch):
+    llm_service.model_health._blocked_until.clear()
+    monkeypatch.setattr(llm_service, "current_free_or_models", ["fast/model:free"])
+    monkeypatch.setattr(config, "FACTCHECK_PLAN_TIMEOUT_SECONDS", 0.15)
+    monkeypatch.setattr(config, "FACTCHECK_LLM_CALL_TIMEOUT_SECONDS", 0.15)
+
+    class HangingProvider:
+        async def complete(self, *args, **kwargs):
+            await asyncio.sleep(30)
+            return None
+
+    monkeypatch.setattr(llm_service, "_get_provider", lambda prov: HangingProvider())
+    started = time.monotonic()
+    plan = await llm_service._plan_factcheck("Курс доллара вырос на 5%")
+    elapsed = time.monotonic() - started
+    llm_service.model_health._blocked_until.clear()
+
+    assert elapsed < 1.0
+    assert plan["queries"][0] == "Курс доллара вырос на 5%"
+    assert any("фактчек" in q for q in plan["queries"])
+
+
+@pytest.mark.asyncio
+async def test_process_llm_inspector_bounds_hanging_judge_and_reports_timeout(monkeypatch):
+    llm_service.model_health._blocked_until.clear()
+    llm_service.chat_histories._data.clear()
+    monkeypatch.setattr(llm_service, "current_free_or_models", ["fast/model:free"])
+    monkeypatch.setattr(config, "FACTCHECK_JUDGE_TIMEOUT_SECONDS", 0.2)
+    monkeypatch.setattr(config, "FACTCHECK_LLM_CALL_TIMEOUT_SECONDS", 0.15)
+    monkeypatch.setattr(config, "FACTCHECK_TOTAL_TIMEOUT_SECONDS", 5.0)
+    monkeypatch.setattr(config, "REQUEST_COOLDOWN_SECONDS", 0.0)
+    plan_reply = json.dumps({
+        "claims": ["ЦБ сохранил ставку"], "queries": ["ЦБ ставка"],
+    }, ensure_ascii=False)
+    calls = {"n": 0}
+
+    class HangingJudgeProvider:
+        async def complete(self, *args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return plan_reply
+            await asyncio.sleep(30)
+            return None
+
+    monkeypatch.setattr(llm_service, "_get_provider", lambda prov: HangingJudgeProvider())
+    monkeypatch.setattr(llm_service, "get_web_evidence", AsyncMock(return_value=None))
+
+    context = MagicMock()
+    context.bot.send_message = AsyncMock(return_value=MagicMock(message_id=1))
+    context.bot.edit_message_text = AsyncMock()
+    context.bot.delete_message = AsyncMock()
+    update = MagicMock()
+    update.effective_chat.id = 7781
+    update.effective_chat.type = "private"
+    update.effective_user.id = None
+
+    started = time.monotonic()
+    reply = await llm_service.process_llm(update, context, "чекай новость", mode="inspector")
+    elapsed = time.monotonic() - started
+    llm_service.model_health._blocked_until.clear()
+
+    assert reply == ""
+    assert elapsed < 2.0
+    final_text = context.bot.edit_message_text.await_args.kwargs["text"]
+    assert "Проверка заняла слишком много времени" in final_text
+
+
+@pytest.mark.asyncio
+async def test_process_llm_inspector_search_timeout_proceeds_to_judge(monkeypatch):
+    llm_service.model_health._blocked_until.clear()
+    llm_service.chat_histories._data.clear()
+    monkeypatch.setattr(config, "FACTCHECK_SEARCH_TIMEOUT_SECONDS", 0.1)
+    monkeypatch.setattr(config, "FACTCHECK_TOTAL_TIMEOUT_SECONDS", 5.0)
+    monkeypatch.setattr(config, "REQUEST_COOLDOWN_SECONDS", 0.0)
+    plan_reply = json.dumps({
+        "claims": ["ЦБ сохранил ставку"], "queries": ["ЦБ ставка"],
+    }, ensure_ascii=False)
+    provider = SequenceCompleteProvider([
+        plan_reply,
+        json.dumps({
+            "verdict": "insufficient", "confidence": 0,
+            "summary": "Поиск не успел завершиться", "evidence": [],
+        }, ensure_ascii=False),
+    ])
+    monkeypatch.setattr(llm_service, "_get_provider", lambda prov: provider)
+
+    async def hanging_search(*args, **kwargs):
+        await asyncio.sleep(30)
+        return None
+
+    monkeypatch.setattr(llm_service, "get_web_evidence", hanging_search)
+    context = MagicMock()
+    context.bot.send_message = AsyncMock(return_value=MagicMock(message_id=1))
+    context.bot.edit_message_text = AsyncMock()
+    context.bot.delete_message = AsyncMock()
+    update = MagicMock()
+    update.effective_chat.id = 7782
+    update.effective_chat.type = "private"
+    update.effective_user.id = None
+
+    started = time.monotonic()
+    await llm_service.process_llm(update, context, "чекай новость", mode="inspector")
+    elapsed = time.monotonic() - started
+    llm_service.model_health._blocked_until.clear()
+
+    assert elapsed < 2.0
+    assert len(provider.calls) == 2
+    assert "ПОИСК НЕ ДАЛ РЕЗУЛЬТАТОВ" in provider.calls[-1][2]
+    assert "Недостаточно данных" in context.bot.edit_message_text.await_args.kwargs["text"]
+
+
+@pytest.mark.asyncio
+async def test_web_search_uses_dedicated_executor_and_does_not_block_default_pool(monkeypatch):
+    """Зависший сетевой поток фактчека не должен занимать default-executor бота."""
+    loop = asyncio.get_running_loop()
+    default_exec = ThreadPoolExecutor(max_workers=1, thread_name_prefix="test-default")
+    web_exec = ThreadPoolExecutor(max_workers=1, thread_name_prefix="test-fc-web")
+    loop.set_default_executor(default_exec)
+    release = threading.Event()
+
+    def stuck_ddgs(*args, **kwargs):
+        release.wait(5)
+        return []
+
+    monkeypatch.setattr(web_utils, "_WEB_EXECUTOR", web_exec)
+    monkeypatch.setattr(web_utils, "_search_ddgs_sync", stuck_ddgs)
+    monkeypatch.setattr(web_utils, "_search_news_sync", lambda *a, **k: [])
+    _stub_extra_evidence_sources(monkeypatch)
+    try:
+        started = time.monotonic()
+        bundle = await web_utils.get_web_evidence(
+            "зависший запрос", fetch_pages=False, timeout=0.05,
+        )
+        assert bundle is None
+        assert time.monotonic() - started < 1.0
+        # default-executor свободен: остальные функции бота (озвучка, модели,
+        # бэкапы) продолжают работать, даже пока поток фактчека завис.
+        result = await asyncio.wait_for(asyncio.to_thread(lambda: "ok"), timeout=1.0)
+        assert result == "ok"
+    finally:
+        release.set()
+        web_exec.shutdown(wait=True)
+        default_exec.shutdown(wait=True)
+
+
+def test_fetch_article_respects_total_deadline(monkeypatch):
+    class SlowResponse:
+        encoding = "utf-8"
+        headers = {"Content-Type": "text/html; charset=utf-8"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def raise_for_status(self):
+            return None
+
+        def iter_content(self, chunk_size=16384):
+            for _ in range(200):
+                time.sleep(0.02)
+                yield b"<p>" + b"x" * 80 + b"</p>"
+
+    monkeypatch.setattr(web_utils.requests, "get", lambda *a, **k: SlowResponse())
+    started = time.monotonic()
+    meta = web_utils._fetch_article_sync("https://example.com/slow", timeout=0.08)
+    elapsed = time.monotonic() - started
+    assert elapsed < 0.6
+    assert meta is not None
+
+
+@pytest.mark.asyncio
+async def test_private_inspector_runs_in_background_and_does_not_block_chat(monkeypatch):
+    from concurrency import wait_background_tasks
+    from handlers import common_handlers
+
+    access.ensure_user(702)
+    gate = asyncio.Event()
+    started = asyncio.Event()
+
+    async def slow_process_llm(*args, **kwargs):
+        started.set()
+        await gate.wait()
+        return ""
+
+    monkeypatch.setattr(common_handlers, "process_llm", slow_process_llm)
+    message = SimpleNamespace(
+        text="проверь: ЦБ сохранил ставку", caption=None, photo=None,
+        forward_origin=None, reply_to_message=None, message_thread_id=None,
+        reply_text=AsyncMock(),
+    )
+    update = SimpleNamespace(
+        effective_user=SimpleNamespace(id=702),
+        effective_chat=SimpleNamespace(id=71),
+        message=message,
+        effective_message=message,
+    )
+    t0 = time.monotonic()
+    await common_handlers.handle_private(update, SimpleNamespace())
+    assert time.monotonic() - t0 < 0.5  # обработчик чата сразу свободен
+    await asyncio.wait_for(started.wait(), timeout=1.0)
+    gate.set()
+    await wait_background_tasks(timeout=2)

@@ -84,6 +84,10 @@ TTS_FALLBACK_PROVIDERS = [
     for p in os.getenv("TTS_FALLBACK_PROVIDERS", "sapi,gtts").split(",")
     if p.strip()
 ]
+# Глобальный выключатель озвучки ответов. Сейчас фича отключена (0):
+# меню/команда /tts недоступны, фоновые задачи и импорт тяжёлого TTS не запускаются.
+# Чтобы включить экспериментальную озвучку, задайте TTS_ENABLED=1.
+TTS_ENABLED = os.getenv("TTS_ENABLED", "0").strip().lower() in ("1", "true", "yes", "on")
 # Озвучка — экспериментальная фича только для администраторов (1); обычным
 # пользователям недоступна и не создаёт фоновых задач. 0 — разрешить всем.
 TTS_ADMIN_ONLY = os.getenv("TTS_ADMIN_ONLY", "1").strip().lower() in ("1", "true", "yes", "on")
@@ -404,3 +408,14 @@ MAX_INFLIGHT_PER_USER = int(os.getenv("MAX_INFLIGHT_PER_USER", "1"))
 
 # Настройки таймаутов
 API_TIMEOUT = 45.0
+# Общий бюджет перебора моделей для обычного чата, сек: бот не должен
+# зависать на минуты, если провайдеры недоступны или отвечают таймаутом.
+LLM_CASCADE_TIMEOUT_SECONDS = float(os.getenv("LLM_CASCADE_TIMEOUT_SECONDS", "75"))
+# Жёсткие лимиты времени фактчека, сек. Гарантируют, что проверка завершится
+# (вердиктом или понятной ошибкой), даже если поиск/LLM зависли:
+FACTCHECK_PLAN_TIMEOUT_SECONDS = float(os.getenv("FACTCHECK_PLAN_TIMEOUT_SECONDS", "20"))
+FACTCHECK_SEARCH_TIMEOUT_SECONDS = float(os.getenv("FACTCHECK_SEARCH_TIMEOUT_SECONDS", "35"))
+FACTCHECK_JUDGE_TIMEOUT_SECONDS = float(os.getenv("FACTCHECK_JUDGE_TIMEOUT_SECONDS", "60"))
+FACTCHECK_TOTAL_TIMEOUT_SECONDS = float(os.getenv("FACTCHECK_TOTAL_TIMEOUT_SECONDS", "120"))
+# Максимальное время одного запроса к модели внутри фактчека (с учётом ретрая), сек.
+FACTCHECK_LLM_CALL_TIMEOUT_SECONDS = float(os.getenv("FACTCHECK_LLM_CALL_TIMEOUT_SECONDS", "25"))
