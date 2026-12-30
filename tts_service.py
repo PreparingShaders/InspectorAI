@@ -485,6 +485,8 @@ async def maybe_send_voice_reply(update, context, text: str, *,
     синтеза/отправки кредиты возвращаются. Возвращает True, если голосовое
     отправлено.
     """
+    if not config.TTS_ENABLED:
+        return False
     user = getattr(update, "effective_user", None)
     user_id = getattr(user, "id", None)
     if not isinstance(user_id, int):
@@ -540,6 +542,8 @@ async def maybe_send_voice_reply(update, context, text: str, *,
 
 def schedule_voice_reply(update, context, text: str, *, thread_id: int | None = None) -> asyncio.Task | None:
     """Запускает озвучку в фоне, чтобы она не задерживала ответ и не блокировала чат."""
+    if not config.TTS_ENABLED:
+        return None
     user = getattr(update, "effective_user", None)
     user_id = getattr(user, "id", None)
     if not isinstance(user_id, int) or not get_voice_replies(user_id):

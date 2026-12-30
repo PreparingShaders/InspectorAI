@@ -29,7 +29,7 @@ def _context():
     return SimpleNamespace(bot=bot), bot
 
 
-def test_main_keyboard_has_single_menu_button_for_all_roles():
+def test_main_keyboard_has_single_menu_button_for_all_roles(monkeypatch):
     from handlers.base import get_main_keyboard
     from handlers.menu_handlers import main_menu_view
 
@@ -48,7 +48,11 @@ def test_main_keyboard_has_single_menu_button_for_all_roles():
     assert "menu:tts" not in regular
     admin_cb = callbacks(main_menu_view(ADMIN_ID)[1])
     assert "menu:admin" in admin_cb and "menu:pro" not in admin_cb
-    assert "menu:tts" in admin_cb
+    # Озвучка выключена глобально, поэтому пункта меню нет даже у админа.
+    assert "menu:tts" not in admin_cb
+    monkeypatch.setattr(config, "TTS_ENABLED", True)
+    admin_cb_enabled = callbacks(main_menu_view(ADMIN_ID)[1])
+    assert "menu:tts" in admin_cb_enabled
 
 
 def test_pro_request_lifecycle_and_role_change_clears_it():

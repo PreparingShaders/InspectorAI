@@ -28,7 +28,10 @@ USER_ID = 901001
 
 
 @pytest.fixture(autouse=True)
-def _clean_voice_state():
+def _clean_voice_state(monkeypatch):
+    # Эти тесты проверяют саму механику TTS (в проде она выключена
+    # глобальным TTS_ENABLED=0; выключенное состояние тестируется отдельно).
+    monkeypatch.setattr(config, "TTS_ENABLED", True)
     state_handlers.user_voice_replies.clear()
     state_handlers.user_tts_voice.clear()
     tts_service._provider_retry_at.clear()

@@ -19,6 +19,7 @@ from telegram import LinkPreviewOptions
 from telegram.constants import MessageLimit
 from telegram.error import BadRequest, NetworkError, TimedOut
 
+import config
 import usage_limits
 from config import (
     GEMINI_API_KEY, OPEN_ROUTER_API_KEY, WORKER_URL, NUTRITION_MODELS,
@@ -29,6 +30,7 @@ from factcheck import (
     claim_datetime_info_for_message,
     factcheck_speech_text,
     fallback_factcheck_plan,
+    parse_factcheck_json,
     parse_factcheck_plan,
     validate_factcheck,
 )
@@ -44,6 +46,9 @@ or_client = AsyncOpenAI(
     api_key=OPEN_ROUTER_API_KEY,
     base_url=f"{WORKER_URL}/v1",
     timeout=API_TIMEOUT,
+    # Ретраи контролируем сами в _try_complete с общим дедлайном: скрытые
+    # повторы SDK умножали таймауты и могли вешать фактчек на десятки минут.
+    max_retries=0,
 )
 gemini_client = genai.Client(
     api_key=GEMINI_API_KEY,
@@ -322,6 +327,8 @@ async def _send_voice_if_enabled(update, context, text: str, thread_id: int | No
     если озвучка выключена, никакие ресурсы на неё не тратятся. Озвучка
     не задерживает текстовый ответ и не блокирует обработку чата.
     """
+    if not config.TTS_ENABLED:
+        return
     user = getattr(update, "effective_user", None)
     user_id = getattr(user, "id", None)
     if not isinstance(user_id, int):
@@ -351,25 +358,55 @@ def _private_draft_enabled() -> bool:
 
 
 async def _try_complete(prov: str, model: str, system_instruction: str, history: list[dict],
-                        query: str, image_data: bytes | None) -> str | None:
+                        query: str, image_data: bytes | None, *,
+                        timeout: float | None = None) -> str | None:
+    """Вызов модели с жёстким дедлайном (timeout — общий бюджет на модель, сек).
+
+    asyncio.wait_for гарантирует возврат, даже если сеть/SDK зависли; без него
+    каскад моделей в фактчеке мог ждать минуты и выглядел как зависший бот.
+    """
     provider = _get_provider(prov)
     started = time.perf_counter()
+    budget = float(timeout) if timeout is not None else float(config.API_TIMEOUT)
+    deadline = time.monotonic() + max(0.05, budget)
+    last_error: Exception | None = None
     for attempt in range(2):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.05:
+            break
         try:
-            reply = await provider.complete(model, system_instruction, history, query, image_data)
+            reply = await asyncio.wait_for(
+                provider.complete(model, system_instruction, history, query, image_data),
+                timeout=remaining,
+            )
             elapsed = time.perf_counter() - started
             if reply:
                 model_health.mark_success(model)
                 logger.info("LLM %s/%s ответил за %.2fs", prov, model, elapsed)
             return reply
+        except asyncio.TimeoutError:
+            last_error = TimeoutError(f"модель {prov}/{model} не ответила за {budget:.1f} с")
+            model_health.mark_failure(model, last_error)
+            logger.warning(
+                "Таймаут LLM %s/%s (бюджет %.1f с, попытка %d)",
+                prov, model, budget, attempt + 1,
+            )
+            if deadline - time.monotonic() <= 0.6:
+                break
+            await asyncio.sleep(0.25)
         except Exception as e:
-            if attempt == 0 and _is_transient_error(e):
+            last_error = e
+            if attempt == 0 and _is_transient_error(e) and deadline - time.monotonic() > 1.0:
                 logger.warning("Временная ошибка %s/%s, повтор: %s", prov, model, e)
                 await asyncio.sleep(0.5)
                 continue
             model_health.mark_failure(model, e)
             logger.error("Ошибка %s/%s: %s", prov, model, e)
             return None
+    if last_error is not None:
+        if model_health.is_available(model):
+            model_health.mark_failure(model, last_error)
+        logger.error("Ошибка %s/%s: %s", prov, model, last_error)
     return None
 
 
@@ -401,7 +438,8 @@ def _clean_image_claim(reply: str) -> str:
 
 
 async def _extract_claim_from_image(image_data: bytes | None, caption: str = "",
-                                    selected_model: str | None = None) -> str:
+                                    selected_model: str | None = None, *,
+                                    timeout: float | None = None) -> str:
     """Просит vision-модель вытащить проверяемое утверждение с фото."""
     if not image_data:
         return ""
@@ -415,11 +453,19 @@ async def _extract_claim_from_image(image_data: bytes | None, caption: str = "",
         [c for c in candidates if c[0] == "gemini"]
         + [c for c in candidates if c[0] != "gemini"]
     )
+    budget = float(timeout) if timeout is not None else float(config.FACTCHECK_JUDGE_TIMEOUT_SECONDS)
+    deadline = time.monotonic() + max(0.1, budget)
+    per_call = float(config.FACTCHECK_LLM_CALL_TIMEOUT_SECONDS)
     for prov, model in ordered:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.2:
+            logger.warning("Распознавание утверждения на фото: исчерпан бюджет %.1f с", budget)
+            break
         if not model_health.is_available(model):
             continue
         reply = await _try_complete(
             prov, model, _IMAGE_CLAIM_SYSTEM, [], prompt, image_data,
+            timeout=min(remaining, per_call),
         )
         if not reply:
             continue
@@ -435,7 +481,8 @@ async def _try_stream(update, context, status_msg, prov: str, model: str, system
                       history: list[dict], query: str, image_data: bytes | None,
                       header: str, chat_id: int, thread_id: int | None,
                       use_draft: bool = False, draft_id: int | None = None,
-                      is_private: bool = False) -> tuple[str | None, bool]:
+                      is_private: bool = False,
+                      timeout: float | None = None) -> tuple[str | None, bool]:
     """Пробует потоковую генерацию.
 
     Возвращает (ответ, успешно_завершено). При ошибке до первого токена или
@@ -445,10 +492,11 @@ async def _try_stream(update, context, status_msg, prov: str, model: str, system
     """
     provider = _get_provider(prov)
     started = time.perf_counter()
+    chunk_timeout = float(timeout) if timeout is not None else float(config.API_TIMEOUT)
     try:
         gen = provider.stream(model, system_instruction, history, query, image_data)
         try:
-            first = await gen.__anext__()
+            first = await asyncio.wait_for(gen.__anext__(), timeout=max(0.1, chunk_timeout))
         except StopAsyncIteration:
             return None, False
     except Exception as e:
@@ -477,7 +525,13 @@ async def _try_stream(update, context, status_msg, prov: str, model: str, system
     except Exception as e:
         logger.warning("Не удалось обновить сообщение стрима: %s", e)
     try:
-        async for chunk in gen:
+        while True:
+            try:
+                chunk = await asyncio.wait_for(
+                    gen.__anext__(), timeout=max(0.1, chunk_timeout),
+                )
+            except StopAsyncIteration:
+                break
             if chunk:
                 accumulator.append(chunk)
                 try:
@@ -549,28 +603,47 @@ def _factcheck_planner_enabled() -> bool:
     return os.getenv("FACTCHECK_PLANNER_ENABLED", "1").lower() in ("1", "true", "yes", "on")
 
 
-async def _plan_factcheck(claim_text: str, selected_model: str | None = None) -> dict:
+async def _plan_factcheck(claim_text: str, selected_model: str | None = None, *,
+                          timeout: float | None = None) -> dict:
     """Первый вызов LLM: выделяет проверяемые утверждения и поисковые запросы.
 
-    При ошибке/невалидном ответе возвращает эвристический план, чтобы фактчек
-    не ломался из-за планировщика.
+    При ошибке/невалидном ответе/таймауте возвращает эвристический план, чтобы
+    фактчек не ломался и не зависал из-за планировщика.
     """
     fallback = fallback_factcheck_plan(claim_text)
     if not _factcheck_planner_enabled() or not (claim_text or "").strip():
         return fallback
 
+    budget = float(timeout) if timeout is not None else float(config.FACTCHECK_PLAN_TIMEOUT_SECONDS)
+    deadline = time.monotonic() + max(0.1, budget)
+    per_call = max(
+        0.1, min(float(config.FACTCHECK_PLAN_CALL_TIMEOUT_SECONDS), budget)
+    )
     system_prompt = get_factcheck_planner_prompt()
     for prov, model in _build_model_list(selected_model, "inspector"):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.2:
+            logger.warning("Планировщик фактчека: исчерпан бюджет %.1f с — эвристика", budget)
+            break
         if not model_health.is_available(model):
             continue
-        reply = await _try_complete(prov, model, system_prompt, [], claim_text, None)
+        reply = await _try_complete(
+            prov, model, system_prompt, [], claim_text, None,
+            timeout=min(remaining, per_call),
+        )
         if not reply:
+            # Таймаут/ошибка провайдера — _try_complete уже пометил модель,
+            # идём к следующей модели каскада, пока есть бюджет этапа.
             continue
         plan = parse_factcheck_plan(reply)
         if plan and (plan.get("queries") or plan.get("claims")):
             return plan
-        # Модель ответила, но не в формате плана — не тратим остальные модели.
-        break
+        # Модель ответила невалидным планом (не JSON/пустой ответ) — это тоже
+        # ошибка модели, пробуем следующую по каскаду, а не сдаёмся сразу.
+        logger.warning(
+            "Планировщик фактчека: модель %s/%s вернула невалидный план, пробую следующую",
+            prov, model,
+        )
     return fallback
 
 
@@ -647,6 +720,12 @@ async def _process_llm_inner(update, context, query, selected_model=None, select
     chat = update.effective_chat
     chat_id = chat.id
     chat_type = getattr(chat, "type", None)
+    inspector_deadline: float | None = None
+    inspector_judge_timed_out = False
+    if mode == "inspector":
+        inspector_deadline = time.monotonic() + max(
+            1.0, float(config.FACTCHECK_TOTAL_TIMEOUT_SECONDS)
+        )
 
     if system_prompt_override:
         system_instruction = system_prompt_override
@@ -686,8 +765,12 @@ async def _process_llm_inner(update, context, query, selected_model=None, select
 
     if mode == "inspector" and image_data:
         await _safe_edit_status(context, chat_id, status_msg, "🖼 Читаю текст с фото...")
+        image_timeout = float(config.FACTCHECK_JUDGE_TIMEOUT_SECONDS)
+        if inspector_deadline is not None:
+            image_timeout = max(1.0, min(image_timeout, inspector_deadline - time.monotonic()))
         extracted = await _extract_claim_from_image(
             image_data, caption=str(query or ""), selected_model=selected_model,
+            timeout=image_timeout,
         )
         if not extracted:
             # Если модель не смогла прочитать фото, но в подписи есть готовое утверждение —
@@ -724,7 +807,16 @@ async def _process_llm_inner(update, context, query, selected_model=None, select
     if mode == "inspector":
         search_term = _extract_search_term(query)
         await _safe_edit_status(context, chat_id, status_msg, "🧠 Разбираю утверждение...")
-        plan = await _plan_factcheck(search_term or query, selected_model=selected_model)
+        plan_budget = float(config.FACTCHECK_PLAN_TIMEOUT_SECONDS)
+        if inspector_deadline is not None:
+            plan_budget = max(0.5, min(plan_budget, inspector_deadline - time.monotonic()))
+        try:
+            plan = await _plan_factcheck(
+                search_term or query, selected_model=selected_model, timeout=plan_budget,
+            )
+        except Exception as e:
+            logger.warning("Планировщик фактчека упал, беру эвристику: %s", e)
+            plan = fallback_factcheck_plan(search_term or query)
         plan_claims = [
             re.sub(r"\s+", " ", str(c or "")).strip()
             for c in (plan.get("claims") or [])[:3]
@@ -744,9 +836,26 @@ async def _process_llm_inner(update, context, query, selected_model=None, select
             await _safe_edit_status(context, chat_id, status_msg, text)
 
         await _safe_edit_status(context, chat_id, status_msg, "🌐 Ищу информацию в сети...")
-        evidence_bundle = (
-            await get_web_evidence(queries, progress=_factcheck_progress) if queries else None
-        )
+        search_timeout = float(config.FACTCHECK_SEARCH_TIMEOUT_SECONDS)
+        if inspector_deadline is not None:
+            search_timeout = max(
+                1.0, min(search_timeout, inspector_deadline - time.monotonic() - 1.0)
+            )
+        evidence_bundle = None
+        if queries:
+            try:
+                evidence_bundle = await asyncio.wait_for(
+                    get_web_evidence(queries, progress=_factcheck_progress),
+                    timeout=search_timeout,
+                )
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "Фактчек: поиск доказательств превысил лимит %.1f с", search_timeout
+                )
+                evidence_bundle = None
+            except Exception as e:
+                logger.warning("Фактчек: ошибка поиска доказательств: %s", e)
+                evidence_bundle = None
         if evidence_bundle:
             if isinstance(evidence_bundle, EvidenceBundle):
                 web_data = evidence_bundle.context
@@ -795,10 +904,35 @@ async def _process_llm_inner(update, context, query, selected_model=None, select
 
     models_to_try = _build_model_list(selected_model, mode)
     reply_text, used_model_path, used_prov = None, None, None
+    # Если все модели вернули невалидный JSON фактчека, покажем «Недостаточно
+    # данных» по последнему ответу, но сначала попробуем весь каскад.
+    inspector_invalid_fallback: tuple[str, str, str] | None = None
+
+    if mode == "inspector":
+        judge_deadline = time.monotonic() + max(
+            0.5, float(config.FACTCHECK_JUDGE_TIMEOUT_SECONDS)
+        )
+        if inspector_deadline is not None:
+            judge_deadline = min(judge_deadline, inspector_deadline)
+    else:
+        judge_deadline = time.monotonic() + max(
+            1.0, float(config.LLM_CASCADE_TIMEOUT_SECONDS)
+        )
 
     for prov, m_path in models_to_try:
         if not model_health.is_available(m_path):
             continue
+        remaining = judge_deadline - time.monotonic()
+        if remaining <= 0.2:
+            if mode == "inspector":
+                inspector_judge_timed_out = True
+                logger.warning("Фактчек: исчерпан лимит времени на вердикт")
+            else:
+                logger.warning("Чат: исчерпан лимит времени на перебор моделей")
+            break
+        model_timeout = min(float(API_TIMEOUT), remaining)
+        if mode == "inspector":
+            model_timeout = min(model_timeout, float(config.FACTCHECK_LLM_CALL_TIMEOUT_SECONDS))
         if status_msg:
             name_short = get_model_short_name(m_path, prov)
             await _safe_edit_status(
@@ -813,6 +947,7 @@ async def _process_llm_inner(update, context, query, selected_model=None, select
                 history_before, final_query, image_data, header, chat_id, thread_id,
                 use_draft=use_draft, draft_id=draft_id,
                 is_private=(chat_type == "private"),
+                timeout=model_timeout,
             )
             if completed and stream_reply:
                 reply_text = stream_reply
@@ -824,11 +959,23 @@ async def _process_llm_inner(update, context, query, selected_model=None, select
             continue
 
         reply_text = await _try_complete(
-            prov, m_path, system_instruction, history_before, final_query, image_data
+            prov, m_path, system_instruction, history_before, final_query, image_data,
+            timeout=model_timeout,
         )
         if reply_text:
+            if mode == "inspector" and parse_factcheck_json(reply_text) is None:
+                logger.warning(
+                    "Фактчек: модель %s/%s вернула ответ не в формате JSON, пробую следующую",
+                    prov, m_path,
+                )
+                inspector_invalid_fallback = (reply_text, m_path, prov)
+                reply_text = None
+                continue
             used_model_path, used_prov = m_path, prov
             break
+
+    if not reply_text and inspector_invalid_fallback is not None:
+        reply_text, used_model_path, used_prov = inspector_invalid_fallback
 
     if reply_text:
         chat_histories.append(chat_id, "model", reply_text)
@@ -843,6 +990,11 @@ async def _process_llm_inner(update, context, query, selected_model=None, select
 
     if not reply_text:
         fail_text = "😔 Не удалось получить ответ от моделей. Попробуйте позже."
+        if mode == "inspector" and inspector_judge_timed_out:
+            fail_text = (
+                "⏱ Проверка заняла слишком много времени — модели не ответили вовремя. "
+                "Попробуйте ещё раз чуть позже."
+            )
         try:
             if status_msg:
                 await context.bot.edit_message_text(

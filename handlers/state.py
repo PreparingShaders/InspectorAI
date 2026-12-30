@@ -26,6 +26,8 @@ user_tts_voice: dict[int, str] = {}
 
 def load_user_settings() -> None:
     """Загружает сохранённые выборы моделей и стиля из БД (переживают рестарт)."""
+    if not config.TTS_ENABLED:
+        user_voice_replies.clear()
     try:
         rows = load_all_settings()
     except Exception:
@@ -102,7 +104,9 @@ def set_user_character(user_id: int, key: str) -> None:
 
 
 def can_use_tts(user_id: int) -> bool:
-    """Кому доступна озвучка ответов (по умолчанию — только администраторам)."""
+    """Кому доступна озвучка ответов (глобально выключена + только админы по умолчанию)."""
+    if not config.TTS_ENABLED:
+        return False
     if not isinstance(user_id, int):
         return False
     if config.TTS_ADMIN_ONLY:
@@ -111,7 +115,9 @@ def can_use_tts(user_id: int) -> bool:
 
 
 def get_voice_replies(user_id: int) -> bool:
-    """Включена ли озвучка у пользователя (с учётом админ-ограничения)."""
+    """Включена ли озвучка у пользователя (с учётом глобального выключателя)."""
+    if not config.TTS_ENABLED:
+        return False
     uid = int(user_id)
     # Быстрый выход для всех, у кого озвучка не включена: без запросов к БД.
     if not user_voice_replies.get(uid, False):
@@ -120,6 +126,8 @@ def get_voice_replies(user_id: int) -> bool:
 
 
 def set_voice_replies(user_id: int, enabled: bool) -> None:
+    if not config.TTS_ENABLED:
+        raise PermissionError("Озвучка ответов отключена.")
     uid = int(user_id)
     if enabled and not can_use_tts(uid):
         raise PermissionError("Озвучка ответов доступна только администраторам.")
