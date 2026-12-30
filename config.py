@@ -418,4 +418,8 @@ FACTCHECK_SEARCH_TIMEOUT_SECONDS = float(os.getenv("FACTCHECK_SEARCH_TIMEOUT_SEC
 FACTCHECK_JUDGE_TIMEOUT_SECONDS = float(os.getenv("FACTCHECK_JUDGE_TIMEOUT_SECONDS", "60"))
 FACTCHECK_TOTAL_TIMEOUT_SECONDS = float(os.getenv("FACTCHECK_TOTAL_TIMEOUT_SECONDS", "120"))
 # Максимальное время одного запроса к модели внутри фактчека (с учётом ретрая), сек.
-FACTCHECK_LLM_CALL_TIMEOUT_SECONDS = float(os.getenv("FACTCHECK_LLM_CALL_TIMEOUT_SECONDS", "25"))
+# 20 с × 3 модели = 60 с — успеваем перебрать весь каскад Gemini при таймаутах.
+FACTCHECK_LLM_CALL_TIMEOUT_SECONDS = float(os.getenv("FACTCHECK_LLM_CALL_TIMEOUT_SECONDS", "20"))
+# Таймаут одной модели планировщика: меньше общего бюджета этапа (20 с),
+# чтобы при зависании/ошибке одной модели успеть попробовать следующую.
+FACTCHECK_PLAN_CALL_TIMEOUT_SECONDS = float(os.getenv("FACTCHECK_PLAN_CALL_TIMEOUT_SECONDS", "8"))

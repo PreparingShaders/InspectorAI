@@ -30,6 +30,7 @@ from factcheck import (
     claim_datetime_info_for_message,
     factcheck_speech_text,
     fallback_factcheck_plan,
+    parse_factcheck_json,
     parse_factcheck_plan,
     validate_factcheck,
 )
@@ -615,7 +616,9 @@ async def _plan_factcheck(claim_text: str, selected_model: str | None = None, *,
 
     budget = float(timeout) if timeout is not None else float(config.FACTCHECK_PLAN_TIMEOUT_SECONDS)
     deadline = time.monotonic() + max(0.1, budget)
-    per_call = float(config.FACTCHECK_LLM_CALL_TIMEOUT_SECONDS)
+    per_call = max(
+        0.1, min(float(config.FACTCHECK_PLAN_CALL_TIMEOUT_SECONDS), budget)
+    )
     system_prompt = get_factcheck_planner_prompt()
     for prov, model in _build_model_list(selected_model, "inspector"):
         remaining = deadline - time.monotonic()
@@ -629,12 +632,18 @@ async def _plan_factcheck(claim_text: str, selected_model: str | None = None, *,
             timeout=min(remaining, per_call),
         )
         if not reply:
+            # Таймаут/ошибка провайдера — _try_complete уже пометил модель,
+            # идём к следующей модели каскада, пока есть бюджет этапа.
             continue
         plan = parse_factcheck_plan(reply)
         if plan and (plan.get("queries") or plan.get("claims")):
             return plan
-        # Модель ответила, но не в формате плана — не тратим остальные модели.
-        break
+        # Модель ответила невалидным планом (не JSON/пустой ответ) — это тоже
+        # ошибка модели, пробуем следующую по каскаду, а не сдаёмся сразу.
+        logger.warning(
+            "Планировщик фактчека: модель %s/%s вернула невалидный план, пробую следующую",
+            prov, model,
+        )
     return fallback
 
 
@@ -895,6 +904,9 @@ async def _process_llm_inner(update, context, query, selected_model=None, select
 
     models_to_try = _build_model_list(selected_model, mode)
     reply_text, used_model_path, used_prov = None, None, None
+    # Если все модели вернули невалидный JSON фактчека, покажем «Недостаточно
+    # данных» по последнему ответу, но сначала попробуем весь каскад.
+    inspector_invalid_fallback: tuple[str, str, str] | None = None
 
     if mode == "inspector":
         judge_deadline = time.monotonic() + max(
@@ -951,8 +963,19 @@ async def _process_llm_inner(update, context, query, selected_model=None, select
             timeout=model_timeout,
         )
         if reply_text:
+            if mode == "inspector" and parse_factcheck_json(reply_text) is None:
+                logger.warning(
+                    "Фактчек: модель %s/%s вернула ответ не в формате JSON, пробую следующую",
+                    prov, m_path,
+                )
+                inspector_invalid_fallback = (reply_text, m_path, prov)
+                reply_text = None
+                continue
             used_model_path, used_prov = m_path, prov
             break
+
+    if not reply_text and inspector_invalid_fallback is not None:
+        reply_text, used_model_path, used_prov = inspector_invalid_fallback
 
     if reply_text:
         chat_histories.append(chat_id, "model", reply_text)

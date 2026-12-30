@@ -132,10 +132,16 @@ class FakeCompleteProvider:
 async def test_process_llm_inspector_without_search_results_requires_abstention(monkeypatch):
     llm_service.model_health._blocked_until.clear()
     llm_service.chat_histories._data.clear()
-    provider = FakeCompleteProvider(json.dumps({
-        "verdict": "insufficient", "confidence": 10,
-        "summary": "Источников нет", "evidence": [],
-    }))
+    provider = SequenceCompleteProvider([
+        json.dumps({
+            "claims": ["Свежая новость 2 часа назад"],
+            "queries": ["Свежая новость 2 часа назад"],
+        }, ensure_ascii=False),
+        json.dumps({
+            "verdict": "insufficient", "confidence": 10,
+            "summary": "Источников нет", "evidence": [],
+        }, ensure_ascii=False),
+    ])
     monkeypatch.setattr(llm_service, "_get_provider", lambda prov: provider)
     monkeypatch.setattr(llm_service, "get_web_evidence", AsyncMock(return_value=None))
 
@@ -171,7 +177,12 @@ async def test_process_llm_inspector_without_search_results_requires_abstention(
 async def test_process_llm_inspector_injects_dated_evidence(monkeypatch):
     llm_service.model_health._blocked_until.clear()
     llm_service.chat_histories._data.clear()
-    provider = FakeCompleteProvider()
+    provider = SequenceCompleteProvider([
+        json.dumps({
+            "claims": ["новость"], "queries": ["новость"],
+        }, ensure_ascii=False),
+        _json_reply(),
+    ])
     monkeypatch.setattr(llm_service, "_get_provider", lambda prov: provider)
     bundle = web_utils.EvidenceBundle(
         context="[S1] Новость\nДата публикации: 2026-12-16 14:00 UTC",
@@ -825,15 +836,45 @@ async def test_process_llm_inspector_plans_queries_then_judges(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_plan_factcheck_falls_back_on_invalid_planner_reply(monkeypatch):
+async def test_plan_factcheck_tries_next_model_after_invalid_reply(monkeypatch):
     llm_service.model_health._blocked_until.clear()
-    provider = SequenceCompleteProvider(["я не JSON, извините"])
+    monkeypatch.setattr(llm_service, "current_free_or_models", [])
+    provider = SequenceCompleteProvider([
+        "я не JSON, извините",
+        json.dumps({
+            "claims": ["Курс доллара вырос на 5%"],
+            "queries": ["курс доллара вырос на 5%"],
+        }, ensure_ascii=False),
+    ])
+    monkeypatch.setattr(llm_service, "_get_provider", lambda prov: provider)
+
+    plan = await llm_service._plan_factcheck("Курс доллара вырос на 5%")
+    assert plan["queries"] == ["курс доллара вырос на 5%"]
+    assert len(provider.calls) == 2
+    assert provider.calls[0][0] != provider.calls[1][0]
+
+
+@pytest.mark.asyncio
+async def test_plan_factcheck_falls_back_when_all_models_invalid(monkeypatch):
+    llm_service.model_health._blocked_until.clear()
+    monkeypatch.setattr(llm_service, "current_free_or_models", [])
+
+    class InvalidProvider:
+        def __init__(self):
+            self.calls = []
+
+        async def complete(self, model, *args, **kwargs):
+            self.calls.append(model)
+            return "я не JSON, извините"
+
+    provider = InvalidProvider()
     monkeypatch.setattr(llm_service, "_get_provider", lambda prov: provider)
 
     plan = await llm_service._plan_factcheck("Курс доллара вырос на 5%")
     assert plan["queries"][0] == "Курс доллара вырос на 5%"
     assert any("фактчек" in q for q in plan["queries"])
-    assert len(provider.calls) == 1
+    # Перебрали весь каскад Gemini, а не остановились на первой модели.
+    assert len(provider.calls) == len(config.GEMINI_MODELS)
 
 
 def test_inspector_prompt_requires_reasoning_and_structured_fields():
@@ -1202,6 +1243,122 @@ async def test_plan_factcheck_times_out_hanging_provider_and_uses_fallback(monke
     assert elapsed < 1.0
     assert plan["queries"][0] == "Курс доллара вырос на 5%"
     assert any("фактчек" in q for q in plan["queries"])
+
+
+@pytest.mark.asyncio
+async def test_plan_factcheck_cascades_after_hanging_model(monkeypatch):
+    llm_service.model_health._blocked_until.clear()
+    monkeypatch.setattr(llm_service, "current_free_or_models", [])
+    monkeypatch.setattr(config, "FACTCHECK_PLAN_TIMEOUT_SECONDS", 1.0)
+    monkeypatch.setattr(config, "FACTCHECK_PLAN_CALL_TIMEOUT_SECONDS", 0.15)
+    monkeypatch.setattr(config, "FACTCHECK_LLM_CALL_TIMEOUT_SECONDS", 0.15)
+    calls = []
+
+    class FirstHangsProvider:
+        async def complete(self, model, *args, **kwargs):
+            calls.append(model)
+            if len(calls) == 1:
+                await asyncio.sleep(30)
+                return None
+            return json.dumps({
+                "claims": ["Курс доллара вырос на 5%"],
+                "queries": ["курс доллара вырос на 5%"],
+            }, ensure_ascii=False)
+
+    monkeypatch.setattr(llm_service, "_get_provider", lambda prov: FirstHangsProvider())
+    started = time.monotonic()
+    plan = await llm_service._plan_factcheck("Курс доллара вырос на 5%")
+    elapsed = time.monotonic() - started
+    llm_service.model_health._blocked_until.clear()
+
+    assert elapsed < 1.5
+    assert plan["queries"] == ["курс доллара вырос на 5%"]
+    assert len(calls) >= 2
+    assert calls[0] != calls[1]
+
+
+@pytest.mark.asyncio
+async def test_process_llm_inspector_judge_cascades_after_invalid_json(monkeypatch):
+    llm_service.model_health._blocked_until.clear()
+    llm_service.chat_histories._data.clear()
+    monkeypatch.setattr(llm_service, "current_free_or_models", [])
+    plan_reply = json.dumps({
+        "claims": ["ЦБ сохранил ставку"], "queries": ["ЦБ ставка"],
+    }, ensure_ascii=False)
+    provider = SequenceCompleteProvider([plan_reply, "не JSON", _json_reply()])
+    monkeypatch.setattr(llm_service, "_get_provider", lambda prov: provider)
+    published = datetime(2026, 12, 16, 14, 0, tzinfo=timezone.utc)
+    bundle = web_utils.EvidenceBundle(
+        context="[S1] Новость\nДата публикации: 2026-12-16 14:00 UTC",
+        sources=_dated_sources(published),
+    )
+    monkeypatch.setattr(llm_service, "get_web_evidence", AsyncMock(return_value=bundle))
+    context = MagicMock()
+    context.bot.send_message = AsyncMock(return_value=MagicMock(message_id=1))
+    context.bot.edit_message_text = AsyncMock()
+    context.bot.delete_message = AsyncMock()
+    update = MagicMock()
+    update.effective_chat.id = 7783
+    update.effective_chat.type = "private"
+    update.effective_user.id = None
+
+    await llm_service.process_llm(update, context, "чекай новость", mode="inspector")
+
+    assert len(provider.calls) == 3
+    assert provider.calls[1][0] != provider.calls[2][0]
+    final_text = context.bot.edit_message_text.await_args.kwargs["text"]
+    assert "Опровергнуто" in final_text
+    assert "```json" not in final_text
+
+
+@pytest.mark.asyncio
+async def test_process_llm_inspector_judge_cascades_after_first_model_timeout(monkeypatch):
+    llm_service.model_health._blocked_until.clear()
+    llm_service.chat_histories._data.clear()
+    monkeypatch.setattr(llm_service, "current_free_or_models", [])
+    monkeypatch.setattr(config, "FACTCHECK_JUDGE_TIMEOUT_SECONDS", 1.0)
+    monkeypatch.setattr(config, "FACTCHECK_LLM_CALL_TIMEOUT_SECONDS", 0.15)
+    plan_reply = json.dumps({
+        "claims": ["ЦБ сохранил ставку"], "queries": ["ЦБ ставка"],
+    }, ensure_ascii=False)
+    calls = []
+
+    class FirstJudgeHangsProvider:
+        async def complete(self, model, *args, **kwargs):
+            calls.append(model)
+            if len(calls) == 1:
+                return plan_reply
+            if len(calls) == 2:
+                await asyncio.sleep(30)
+                return None
+            return _json_reply()
+
+    monkeypatch.setattr(llm_service, "_get_provider", lambda prov: FirstJudgeHangsProvider())
+    published = datetime(2026, 12, 16, 14, 0, tzinfo=timezone.utc)
+    bundle = web_utils.EvidenceBundle(
+        context="[S1] Новость\nДата публикации: 2026-12-16 14:00 UTC",
+        sources=_dated_sources(published),
+    )
+    monkeypatch.setattr(llm_service, "get_web_evidence", AsyncMock(return_value=bundle))
+    context = MagicMock()
+    context.bot.send_message = AsyncMock(return_value=MagicMock(message_id=1))
+    context.bot.edit_message_text = AsyncMock()
+    context.bot.delete_message = AsyncMock()
+    update = MagicMock()
+    update.effective_chat.id = 7784
+    update.effective_chat.type = "private"
+    update.effective_user.id = None
+
+    started = time.monotonic()
+    await llm_service.process_llm(update, context, "чекай новость", mode="inspector")
+    elapsed = time.monotonic() - started
+    llm_service.model_health._blocked_until.clear()
+
+    assert elapsed < 1.5
+    assert len(calls) == 3
+    assert calls[1] != calls[2]
+    final_text = context.bot.edit_message_text.await_args.kwargs["text"]
+    assert "Опровергнуто" in final_text
 
 
 @pytest.mark.asyncio
